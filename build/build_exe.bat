@@ -13,6 +13,10 @@ REM
 REM  VLC runtime dir: env var VLC_LIB_DIR wins, else project vendor\vlc
 REM  (same lookup order as build_exe.spec and player\vlc_runtime.py)
 REM
+REM  Runtime data (session.json / logs) lives in dist\VideoFramePlayer, which
+REM  PyInstaller empties on rebuild. backup_runtime.py saves it before the
+REM  build and puts it back afterwards, so viewing history is never lost.
+REM
 REM  All messages are ASCII on purpose: cmd uses the OEM code page by
 REM  default, non-ASCII text in a UTF-8 .bat would render as garbage.
 REM ============================================================
@@ -56,12 +60,27 @@ if not exist "%VLCDIR%\plugins\" (
   exit /b 1
 )
 
+REM PyInstaller empties dist\VideoFramePlayer, which is also the frozen data
+REM root (session.json + logs). Save them first, put them back afterwards.
+echo Backing up runtime data (session.json / logs) ...
+"%PY%" "%~dp0backup_runtime.py" backup
+if errorlevel 1 (
+  echo [WARN] Runtime data backup failed, continuing without backup.
+)
+
 echo Building with PyInstaller (onedir) ...
 "%PY%" -m PyInstaller --noconfirm --clean --distpath "%PROJ%\dist" --workpath "%PROJ%\output" "%~dp0build_exe.spec"
 if errorlevel 1 (
   echo [ERROR] Build failed. See the log above.
+  echo Runtime data is kept in .tmp\build-backup; run backup_runtime.py restore later.
   pause
   exit /b 1
+)
+
+echo Restoring runtime data ...
+"%PY%" "%~dp0backup_runtime.py" restore
+if errorlevel 1 (
+  echo [WARN] Runtime data restore failed; check .tmp\build-backup manually.
 )
 echo.
 echo Done: dist\VideoFramePlayer\VideoFramePlayer.exe

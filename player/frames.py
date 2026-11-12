@@ -90,10 +90,12 @@ class FrameGrid:
         """左键：单帧后退。仅暂停态生效；返回是否真的执行了。"""
         if not self._engine.is_paused() or self._index <= 0:
             return False
-        self._index -= 1
+        target_index = self._index - 1
         try:
-            self._engine.set_time_ms(int(self._index * self.frame_ms))
+            self._engine.set_time_ms(int(target_index * self.frame_ms))
         except Exception as exc:
             logger.warning("后退一帧失败: %s", exc)
             return False
+        # seek 失败时不能把帧序号先减掉，否则显示与真实位置会永久错一格
+        self._index = target_index
         return True

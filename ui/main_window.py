@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -49,10 +50,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from player import app_meta
 from player.engine import EngineError, SUPPORTED_SUFFIXES, VlcEngine
 from player.frames import FrameGrid
 from player.playlist import Playlist, PlaylistError, natural_key, scan_folder
 from player.session import SessionState, SessionStore
+from .session_flow import (
+    MAX_SEEK_RETRIES, RESTORE_DELAY_MS, RESTORE_TAIL_MS, SAVE_INTERVAL_MS,
+    SAVE_POSITION_EPSILON_MS, SEEK_RETRY_MS, SEEK_TOLERANCE_MS,
+    ResumeFlow, SavePolicy,
+)
 from .video_widget import VideoWidget
 
 logger = logging.getLogger(__name__)
@@ -61,15 +68,12 @@ RATE_ITEMS = (("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0), ("3x", 3.0))
 PROGRESS_MAX = 1000   # 用千分比做进度条范围，避免依赖总时长整数上限
 SEEK_STEP_MS = 5000   # 播放态方向键一次跳转 5 秒
 PLAYLIST_WIDTH = 260  # 左侧播放列表固定宽度（需容纳子文件夹层级路径）
+TICK_INTERVAL_MS = 200  # 状态刷新周期
+UI_STALL_WARN_MS = 2000  # 两次 UI 刷新间隔超过它就在日志里留下卡顿证据
 
-# ---- 观看记录相关 ----
-SAVE_INTERVAL_MS = 5000        # 播放期间节流写盘间隔
-SAVE_POSITION_EPSILON_MS = 1000  # 位置变化不足 1 秒且无其它变更时跳过写盘
-RESTORE_DELAY_MS = 400         # 引擎就绪后再延迟恢复，避开启动首帧
-SEEK_RETRY_MS = 200            # 等 VLC 起播 / 确认 seek 的重试间隔
-MAX_SEEK_RETRIES = 15          # 最多等 3 秒，绝不无限等
-SEEK_TOLERANCE_MS = 1500       # 判定断点是否真正落地的容差
-RESTORE_TAIL_MS = 2000         # 断点太靠近片尾时从头播，避免恢复即自动续播
+# 观看记录的节流 / 恢复常量与纯状态机都在 ui/session_flow.py。
+# 上面 import 进来，使 ui.main_window.<NAME> 仍可访问（测试与调试用），
+# 主窗口自身不再维护任何恢复阶段的状态变量。
 
 HINT = (
     "拖入视频或父文件夹（含所有子文件夹）  |  空格 / 点击画面 播放暂停  |  "
@@ -115,7 +119,7 @@ class _ScanBridge(QObject):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Windows 桌面视频播放器")
+        self.setWindowTitle(app_meta.window_title())
         self.resize(1100, 680)
         self.setMinimumSize(760, 460)
         self.setAcceptDrops(True)
@@ -132,29 +136,22 @@ class MainWindow(QMainWindow):
         self._advancing = True     # 防止 Ended 状态被连续 tick 重复消费
         self._end_bridge: _EndBridge | None = None
         self._highlighted_row = -1  # 当前加粗的列表行，用于切换时局部刷新
+        self._last_tick_at = 0.0    # 心跳：UI 主线程被阻塞时留日志证据
 
         # ---- 观看记录状态 ----
         self._session = SessionStore()
+        self._save_policy = SavePolicy()   # 写盘节流（纯逻辑，见 session_flow）
+        self._flow = ResumeFlow()          # 恢复状态机（纯逻辑，见 session_flow）
         self._session_folder = ""        # 仅文件夹模式记录，单文件/多文件拖拽为空
         self._last_position_ms = 0       # 由 _tick 缓存，退出时不额外查询 libvlc
         self._last_duration_ms = 0
-        self._last_saved_pos = -1
-        self._save_dirty = True
-        self._restoring = False          # 恢复流程内部打开视频时不要触发「取消恢复」
-        self._restore_cancelled = False
-        self._restore_token = 0
         self._scan_bridge: _ScanBridge | None = None
-        self._pending_seek_ms: int | None = None
-        self._restore_was_playing = False
-        self._restore_label = ""
-        self._seek_attempts = 0
-        self._seek_submitted = False   # 断点 seek 是否已提交、等待下一拍校验
 
         self._build_ui()
         self._bind_shortcuts()
 
         self._timer = QTimer(self)
-        self._timer.setInterval(200)
+        self._timer.setInterval(TICK_INTERVAL_MS)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
 
@@ -162,6 +159,32 @@ class MainWindow(QMainWindow):
         self._save_timer.setInterval(SAVE_INTERVAL_MS)
         self._save_timer.timeout.connect(self._save_tick)
         self._save_timer.start()
+
+    # 兼容属性：内部状态已迁到 SavePolicy / ResumeFlow，仍保留原来的名字，
+    # 让回归测试与临时调试脚本不必跟着改，也避免窗口里散落重复状态。
+    @property
+    def _pending_seek_ms(self) -> int | None:
+        return self._flow.pending_seek_ms
+
+    @_pending_seek_ms.setter
+    def _pending_seek_ms(self, value: int | None) -> None:
+        self._flow.pending_seek_ms = value
+
+    @property
+    def _restore_label(self) -> str:
+        return self._flow.label
+
+    @_restore_label.setter
+    def _restore_label(self, value: str) -> None:
+        self._flow.label = value
+
+    @property
+    def _save_dirty(self) -> bool:
+        return self._save_policy.dirty
+
+    @_save_dirty.setter
+    def _save_dirty(self, value: bool) -> None:
+        self._save_policy.dirty = bool(value)
 
     # ---------------- 界面 ----------------
     def _build_ui(self) -> None:
@@ -340,7 +363,7 @@ class MainWindow(QMainWindow):
         if self._engine is None or self._grid is None:
             QMessageBox.critical(self, "无法打开", "VLC 运行时未就绪，请检查 vendor/vlc/ 目录。")
             return
-        if not self._restoring:
+        if not self._flow.restoring:
             # 用户主动打开内容：放弃尚未完成的启动恢复
             self._cancel_restore()
         try:
@@ -358,7 +381,7 @@ class MainWindow(QMainWindow):
             self._progress.setValue(0)
             self._expect_end = True
             self._advancing = True
-            self.setWindowTitle(f"{Path(path).name} - Windows 桌面视频播放器")
+            self.setWindowTitle(app_meta.window_title(media=Path(path).name))
             self.statusBar().showMessage(f"正在加载 {Path(path).name} …  |  {HINT}")
         except EngineError as exc:
             logger.error("打开视频失败: %s", exc)
@@ -445,10 +468,9 @@ class MainWindow(QMainWindow):
         if self._playlist.size:
             # 多层子文件夹下可能有重名文件，标题显示相对层级路径便于分辨
             display = self._playlist.rel_name(path)
-            self.setWindowTitle(
-                f"[{self._playlist.index + 1}/{self._playlist.size}] {display}"
-                " - Windows 桌面视频播放器"
-            )
+            self.setWindowTitle(app_meta.window_title(
+                media=f"[{self._playlist.index + 1}/{self._playlist.size}] {display}"
+            ))
 
     def _play_next(self, auto: bool = False) -> None:
         """切下一个；auto=True 表示由「播完自动续播」触发。"""
@@ -756,31 +778,28 @@ class MainWindow(QMainWindow):
         )
 
     def _save_tick(self) -> None:
-        """5 秒节流写盘：位置没明显变化且无其它改动就跳过。"""
-        if (self._engine is None or self._current_path is None
-                or self._pending_seek_ms is not None):
-            # 恢复流程还没确认断点落地，别用 0 附近的临时位置覆盖存档
-            return
-        pos = max(0, int(self._last_position_ms))
-        if (not self._save_dirty
-                and abs(pos - self._last_saved_pos) < SAVE_POSITION_EPSILON_MS):
+        """5 秒节流写盘：判定交给 SavePolicy，这里只投递快照。"""
+        if not self._save_policy.should_save(
+            ready=self._engine is not None,
+            has_path=self._current_path is not None,
+            restore_pending=self._pending_seek_ms is not None,
+            position_ms=self._last_position_ms,
+        ):
             return
         try:
             self._session.save(self._snapshot())   # 只投递队列，不碰磁盘
-            self._last_saved_pos = pos
-            self._save_dirty = False
+            self._save_policy.mark_saved(self._last_position_ms)
         except Exception as exc:
             logger.warning("保存观看记录失败: %s", exc)
 
     def _cancel_restore(self) -> None:
         """用户主动打开内容后，放弃尚未完成的启动恢复。"""
-        self._restore_cancelled = True
-        self._pending_seek_ms = None
+        self._flow.cancel()
 
     # ---------------- 观看记录：恢复 ----------------
     def _restore_session(self) -> None:
         """引擎就绪、界面稳定后调用：读记录 → 后台重建列表 → 打开断点。"""
-        if self._engine is None or self._restore_cancelled:
+        if self._engine is None or self._flow.cancelled:
             return
         state = self._session.load()
         if state is None or not state.auto_resume or not state.current_path:
@@ -791,8 +810,7 @@ class MainWindow(QMainWindow):
             return
 
         self._apply_preferences(state)
-        self._restore_token += 1
-        token = self._restore_token
+        token = self._flow.next_token()
 
         if state.folder and Path(state.folder).is_dir():
             # 目录遍历放后台线程：冷盘 / 网络盘 / 数百个视频都不冻结界面
@@ -829,7 +847,7 @@ class MainWindow(QMainWindow):
     def _on_restore_scan_done(self, payload) -> None:
         """主线程：拿到扫描结果后一次性填充列表并打开断点。"""
         token, state, items = payload
-        if (token != self._restore_token or self._restore_cancelled
+        if (token != self._flow.token or self._flow.cancelled
                 or self._engine is None):
             return
         # 文件夹还在但视频都没了：退化为单文件恢复
@@ -839,7 +857,7 @@ class MainWindow(QMainWindow):
 
     def _begin_restore(self, state: SessionState, items: list[Path] | None) -> None:
         path = Path(state.current_path)
-        self._restoring = True
+        self._flow.restoring = True
         try:
             if items:
                 # 优先按绝对路径定位当前集；找不到就用存档序号兜底
@@ -857,91 +875,73 @@ class MainWindow(QMainWindow):
                 self._session_folder = ""
                 self.open_file(str(path), reset_rate=False)
             # open_file 是异步的：on_opened 信号一定在本方法返回之后才到主线程
-            self._pending_seek_ms = state.position_ms
-            self._restore_was_playing = state.was_playing
-            self._restore_label = f"{path.name} @ {format_time(state.position_ms)}"
+            label = f"{path.name} @ {format_time(state.position_ms)}"
+            self._flow.begin(
+                position_ms=state.position_ms,
+                was_playing=state.was_playing,
+                label=label,
+            )
             self.statusBar().showMessage(
-                f"正在恢复上次观看：{self._restore_label} …", 4000
+                f"正在恢复上次观看：{label} …", 4000
             )
         finally:
-            self._restoring = False
+            self._flow.restoring = False
         self._save_dirty = True
 
-    def _schedule_seek_retry(self) -> None:
-        self._seek_attempts += 1
-        QTimer.singleShot(SEEK_RETRY_MS, self._apply_pending_seek)
-
     def _apply_pending_seek(self) -> None:
-        """媒体打开后的断点 seek：提交 → 隔一拍校验 → 未落地再提交。
+        """断点 seek 的状态机驱动：决策在 ResumeFlow，副作用留在这里。
 
-        VLC 的 ``play()`` 是异步的，而且刚起播时 ``set_time()`` 会「乐观」
-        返回成功、``get_time()`` 也立刻报出目标值，但随后 demux 真正开始
-        时又把位置冲回 0（表现为「提示已恢复、实际从头播」）。所以不能
-        同拍校验：提交后隔 SEEK_RETRY_MS 再读一次，被冲掉就重新提交，
-        有限次重试；全部在主线程，不新增任何阻塞的 libvlc 调用。
+        VLC 刚起播时 ``set_time()`` 会乐观返回成功、``get_time()`` 也立刻
+        报出目标值，随后 demux 真正开始又把位置冲回 0。因此必须「提交 →
+        隔一拍校验 → 未落地重试」，且重试次数有限；引擎调用只往后台 worker
+        投递任务，主线程不做任何阻塞式 libvlc 调用。
         """
-        if self._pending_seek_ms is None or self._engine is None:
+        if self._engine is None:
             return
-        if self._engine.is_busy():
-            self._schedule_seek_retry()
-            return
-
-        length = self._engine.get_length_ms()
-        pos = int(self._pending_seek_ms)
-        target = (
-            pos if pos > 0 and (length <= 0 or pos < length - RESTORE_TAIL_MS)
-            else 0
-        )   # 片尾断点：从头播，避免恢复即触发自动续播
-
-        # 阶段 1：等 VLC 进入可 seek 状态后提交跳转
-        if not self._seek_submitted:
-            seekable = self._engine.is_playing() or self._engine.is_paused()
-            logger.debug(
-                "恢复 seek 提交前: 第 %d 拍 pos=%d length=%d seekable=%s",
-                self._seek_attempts, pos, length, seekable,
-            )
-            if (length <= 0 or not seekable) \
-                    and self._seek_attempts < MAX_SEEK_RETRIES:
-                self._schedule_seek_retry()
-                return
-            if target > 0:
-                try:
-                    self._engine.set_time_ms(pos)
-                except Exception as exc:
-                    logger.warning("恢复播放位置失败: %s", exc)
-            self._seek_submitted = True
-            self._schedule_seek_retry()   # 下一拍才校验，避开乐观读值
-            return
-
-        # 阶段 2：延迟校验。VLC 若已把位置冲回 0，重新提交一轮
-        actual = self._engine.get_time_ms()
-        logger.debug(
-            "恢复 seek 延迟校验: 第 %d 拍 actual=%d target=%d",
-            self._seek_attempts, actual, target,
+        action = self._flow.plan(
+            busy=self._engine.is_busy(),
+            length_ms=self._engine.get_length_ms(),
+            seekable=self._engine.is_playing() or self._engine.is_paused(),
+            actual_ms=self._engine.get_time_ms(),
         )
-        if target > 0 and abs(actual - target) > SEEK_TOLERANCE_MS:
-            self._seek_submitted = False
-            if self._seek_attempts < MAX_SEEK_RETRIES:
-                self._schedule_seek_retry()
-                return
-            logger.warning(
-                "恢复播放位置未能确认: 目标 %d ms，实际 %d ms", target, actual
-            )
+        logger.debug(
+            "恢复 seek 决策: action=%s 第 %d 拍 pending=%s",
+            action, self._flow.seek_attempts, self._flow.pending_seek_ms,
+        )
+        if action == "idle":
+            return
+        if action in ("retry", "submit"):
+            if action == "submit":
+                target = self._flow.target(self._engine.get_length_ms())
+                if target > 0:
+                    try:
+                        self._engine.set_time_ms(target)
+                    except Exception as exc:
+                        logger.warning("恢复播放位置失败: %s", exc)
+            # 提交与校验必须分两拍；target=0（片尾 / 起点）也要走这一拍
+            QTimer.singleShot(SEEK_RETRY_MS, self._apply_pending_seek)
+            return
 
+        if self._flow.give_up:
+            logger.warning(
+                "恢复播放位置未能确认: 目标 %s ms，实际 %d ms",
+                self._flow.pending_seek_ms, self._flow.last_actual_ms,
+            )
+        label = self._flow.label
+        was_playing = self._flow.was_playing
         try:
             if self._grid is not None:
                 self._grid.sync_from_time()
-            if not self._restore_was_playing:
+            if not was_playing:
                 self._engine.pause()
         except Exception as exc:
             logger.warning("恢复播放状态失败: %s", exc)
         finally:
-            self._pending_seek_ms = None
-            self._seek_submitted = False
+            self._flow.finish()
             self._refresh_frame_info()
-            tip = "（空格继续播放）" if not self._restore_was_playing else "（继续播放）"
+            tip = "（继续播放）" if was_playing else "（空格继续播放）"
             self.statusBar().showMessage(
-                f"已恢复上次观看：{self._restore_label}{tip}", 8000
+                f"已恢复上次观看：{label}{tip}", 8000
             )
 
     # ---------------- 引擎后台线程通知（已转到 Qt 主线程）----------------
@@ -952,8 +952,7 @@ class MainWindow(QMainWindow):
         self._advancing = True
         if self._pending_seek_ms is not None:
             # VLC 刚 play() 时可能还没解析出时长，延迟一拍再 seek（不阻塞）
-            self._seek_attempts = 0
-            self._seek_submitted = False
+            self._flow.on_media_opened()
             QTimer.singleShot(SEEK_RETRY_MS, self._apply_pending_seek)
             return
         self._refresh_frame_info()
@@ -965,7 +964,7 @@ class MainWindow(QMainWindow):
     def _on_engine_failed(self, message: str) -> None:
         """后台任务失败：只提示状态栏，不弹模态框打断用户操作。"""
         logger.error("播放引擎后台任务失败: %s", message)
-        self._pending_seek_ms = None
+        self._flow.abort()
         self.statusBar().showMessage(f"操作失败: {message}", 8000)
 
     # ---------------- 定时刷新 ----------------
@@ -994,6 +993,18 @@ class MainWindow(QMainWindow):
             logger.warning("处理播放结束事件异常: %s", exc)
 
     def _tick(self) -> None:
+        # 心跳必须在所有 early return 之前：主线程被 VLC / 消息循环卡住时，
+        # 恢复后第一拍就能把停顿时长写进文件日志，即使没开 py-spy 也有证据。
+        now = time.monotonic()
+        if self._last_tick_at:
+            gap_ms = (now - self._last_tick_at) * 1000
+            if gap_ms > UI_STALL_WARN_MS:
+                logger.warning(
+                    "UI 主线程疑似卡顿：距上次刷新 %.0f ms"
+                    "（阈值 %d ms，定时器 %d ms）",
+                    gap_ms, UI_STALL_WARN_MS, TICK_INTERVAL_MS,
+                )
+        self._last_tick_at = now
         if self._engine is None or self._engine.is_busy():
             # 后台正在打开/停止媒体：跳过本轮全部 libvlc 查询，避免竞态
             return
@@ -1032,6 +1043,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"操作失败: {exc}", 3000)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        logger.info("=== 退出 %s v%s ===", app_meta.APP_NAME, app_meta.__version__)
         try:
             self._timer.stop()
             self._save_timer.stop()

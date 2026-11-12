@@ -14,17 +14,19 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
+from player import app_meta, log_setup
 from ui.main_window import MainWindow
 
 
 def main() -> int:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    # 必须先装日志再构造 Qt / VLC：打包 exe 是 console=False，
+    # 没有文件日志的话运行期 WARNING/ERROR 全部石沉大海。
+    log_setup.setup_logging()
+    log_setup.log_startup_banner()
     try:
         app = QApplication(sys.argv)
-        app.setApplicationName("Windows 桌面视频播放器")
+        app.setApplicationName(app_meta.APP_NAME)
+        app.setApplicationVersion(app_meta.__version__)
         window = MainWindow()
         window.show()
         # 先让 Qt 把窗口真正绘制出来：VLC 初始化（加载 360 个插件）期间

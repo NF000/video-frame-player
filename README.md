@@ -4,6 +4,9 @@
 
 仓库：<https://github.com/NF000/video-frame-player>
 
+> 当前版本 **0.2.0**（唯一来源 `player/app_meta.py`）。窗口标题始终带版本号，
+> 可一眼确认运行的是不是最新一次构建；打包 exe 也用同一版本号写启动日志。
+
 ## 功能
 
 | 能力 | 说明 |
@@ -17,6 +20,7 @@
 | 界面 | 单窗口 + 左侧播放列表，窗口可自由缩放，`F` 全屏 / `Esc` 退出 |
 | 断点续播 | 自动记住上次的文件夹 / 视频 / 播放位置 / 倍速与音量，下次打开接着看；记录存**项目目录**、不写 C 盘（详见「观看记录」章节） |
 | 流畅性 | **UI 主线程零 libvlc 调用**：所有 VLC 操作（含状态查询）都在后台线程串行执行，每 50ms 采一份状态快照供界面读取；切换视频、载入数百个文件、点击 / 快进都不会让界面「未响应」（详见「界面流畅性设计」） |
+| 可观测性 | 项目内滚动文件日志、启动现场、UI 卡顿心跳告警；窗口标题带版本号，随时能确认跑的是哪次构建（详见「日志与排障」） |
 
 ## 操作方式
 
@@ -63,7 +67,13 @@ build\build_exe.bat
 
 **分发时必须把整个 `VideoFramePlayer` 文件夹一起给出**（含 `_internal\` 与 `plugins\`），只发单个 exe 会导致 VLC 找不到解码插件。
 
-> **运行数据也在这个文件夹里**：冻结态的数据根就是 exe 所在文件夹，观看记录 `session.json` 会写在 exe 同级；整个文件夹搬到别的盘/机器时记录跟着走。把文件夹复制给别人之前，删掉 `session.json` 即可清除自己的观看进度。源码运行（`python main.py`）时记录写在工程根。
+> **运行数据也在这个文件夹里**：冻结态的数据根就是 exe 所在文件夹，观看记录 `session.json` 与日志 `logs\app.log` 都写在里面；整个文件夹搬到别的盘/机器时记录跟着走。把文件夹复制给别人之前，删掉 `session.json` 和 `logs\` 即可清除自己的观看进度与诊断记录。源码运行（`python main.py`）时两者写在工程根。
+
+**重打包不会丢运行数据。** PyInstaller 会先清空 `dist\VideoFramePlayer\`，`build_exe.bat` 因此在打包前调用 `build\backup_runtime.py backup`、成功后调用 `restore`，把 `session.json*`（含 `.migrated`）和 `logs\app.log*` 暂存到项目内 `.tmp\build-backup\` 再放回。每次备份写 `manifest.json`，只恢复本次真正备份到的文件，不会把陈旧存档带回新产物；目标文件比备份更新时也不覆盖。打包失败时备份仍保留，可手动恢复：
+
+```bash
+python build/backup_runtime.py restore
+```
 
 > **改完源码一定要重新打包。** `dist\` 里的 exe 是上次打包时的快照，不会随源码自动更新。改了功能却仍运行旧 exe，会表现为「新功能没生效」。可用 `VideoFramePlayer.exe` 的修改时间确认是否为最新一次打包产物。
 
@@ -87,17 +97,22 @@ build\build_exe.bat
 ## 目录结构
 
 ```
-main.py                     程序入口
+main.py                     程序入口（日志初始化 → Qt → 引擎）
+player/app_meta.py          版本号 / 窗口标题的唯一来源
+player/log_setup.py         控制台 + 项目内滚动文件日志、启动现场
 player/vlc_runtime.py       VLC 运行时定位与加载（必须在 import vlc 之前）
 player/engine.py            后台串行 libvlc 引擎 + 50ms 状态快照（UI 主线程零 VLC 调用）
 player/frames.py            帧网格与单帧步进
 player/playlist.py          递归扫描、自然排序、播放列表
-player/session.py           观看记录：项目目录路径解析 / 旧存档一次性搬迁 / 容错读写 / 后台合并写 / 原子替换
-ui/main_window.py           主窗口、控件、快捷键、拖拽、自动续播、断点恢复
+player/session.py           观看记录：路径解析 / 旧存档搬迁 / 容错读写 / 后台合并写 / 原子替换
+ui/session_flow.py          写盘节流 + 断点恢复状态机（纯逻辑，可脱离 Qt/VLC 单测）
+ui/main_window.py           主窗口、控件、快捷键、拖拽、自动续播（UI 胶水）
 ui/video_widget.py          原生窗口句柄 + 点击画面检测
 build/build_exe.spec        PyInstaller 配置（onedir + VLC datas）
-build/build_exe.bat         一键打包
-tests/                      回归测试（假引擎 + offscreen Qt，无需真实 VLC）
+build/build_exe.bat         一键打包（含运行数据备份 / 恢复）
+build/backup_runtime.py     打包前后搬运 session.json 与 logs
+tests/                      单元测试（假引擎 + offscreen Qt，无需真实 VLC）
+tests/e2e/e2e_session.py    真实 VLC 两进程断点验证（手工运行）
 requirements.txt            pip 依赖
 vendor/vlc/                 （不入库）VLC 便携运行时
 ```
@@ -120,6 +135,31 @@ Windows 上 VLC 会把视频输出嵌成 Qt 的**原生子窗口**，vout 线程
 点击画面的 `WM_PARENTNOTIFY` 钩子会被 Qt 用于**每一条** Windows 消息，因此对非目标消息只做一两次整数比较就返回，不构造对象、不抛异常；40ms 轮询也只在「左键按下边沿 + 窗口激活 + 光标在画面内」时才上报。
 
 > 连 `get_time()` 这类只读查询也放在后台是刻意的：它们同样要拿 libvlc 内部锁，真实桌面上正是它与 vout 窗口消息循环互相等待的高发点。代价是界面状态最多滞后 50ms，肉眼无感。
+>
+> 断点恢复的状态机已抽到 `ui/session_flow.py`：写盘节流判定、两阶段 seek、重试计数、扫描 token、用户取消都是不依赖 Qt / libvlc 的纯 Python 类，可单独单测；`MainWindow` 只按它给出的动作调用引擎与定时器。
+
+## 日志与排障
+
+打包 exe 是 `console=False` 的 GUI 程序，`stderr` 没有控制台可去。因此 `main.py` 在构造 Qt / VLC 之前先装日志：控制台 INFO、文件 DEBUG，UTF-8，2MB × 3 份滚动。
+
+| 形态 | 日志路径 |
+| --- | --- |
+| 源码运行 | `<工程根>\logs\app.log` |
+| 打包 exe | `<exe 所在分发文件夹>\logs\app.log` |
+| `VFP_DATA_DIR` 覆盖 | `<VFP_DATA_DIR>\logs\app.log` |
+
+启动会写一份现场：版本号、Python 版本、系统、是否冻结态、数据根、日志 / 存档路径及关键环境变量；引擎就绪后记录 VLC 运行时目录，退出再写一条分隔线，方便按会话切分。
+
+**UI 卡顿心跳**：200ms 刷新定时器在每一拍开头检查距上次刷新的间隔，超过 2 秒就写一条 `UI 主线程疑似卡顿` 的 WARNING 并带上停顿毫秒数。即使没开外部诊断工具，卡过一次也会留下证据（系统休眠 / 断点调试也可能触发，看时间戳即可分辨）。
+
+遇到「未响应」时：
+
+1. 别强杀，等 2–3 秒让它自己恢复；
+2. 打开上表的 `app.log`，找 `UI 主线程疑似卡顿` 及前后的 WARNING / ERROR，记下时间点；
+3. 需要线程级堆栈时，用本机 `.tmp/diag/watch_freeze.py` 配合 `.tmp/tools/pyspy/py-spy.exe` 在卡住时 attach 打包 exe，把 dump 结果一起留档（这两个是本机诊断工具，位于 `.tmp/`，不入库）；
+4. 重打包时日志由 `build_exe.bat` 自动备份，不会因 PyInstaller 清空目录而丢失。
+
+> 日志只写本地，无任何网络上报；目录不可写 / 文件损坏时退回纯控制台，绝不影响启动。
 
 ## 观看记录 / 断点续播
 
@@ -143,7 +183,7 @@ Windows 上 VLC 会把视频输出嵌成 Qt 的**原生子窗口**，vout 线程
 
 **旧存档一次性搬迁**：从旧版（存档在 `%APPDATA%\VideoFramePlayer\session.json`）升级后，首次启动会自动把旧存档复制到新位置，并把原文件改名为 `session.json.migrated` **保留作备份**（不删除、不覆盖已有的新存档、不解析内容）。搬迁失败只记日志，绝不影响启动。
 
-**如何确认功能确实在运行**：正常关闭一次软件后，按上表找到 `session.json`，确认存在、`position_ms` 是刚才的播放位置；重开时状态栏应出现「已恢复上次观看」。如果新位置没有文件，说明运行的是**未包含该功能的旧 exe**，需要重新打包。
+**如何确认功能确实在运行**：正常关闭一次软件后，按上表找到 `session.json`，确认存在、`position_ms` 是刚才的播放位置；重开时状态栏应出现「已恢复上次观看」。如果新位置没有文件，说明运行的是**未包含该功能的旧 exe**，需要重新打包 —— 窗口标题的版本号与 `logs\app.log` 启动现场里的「数据根」可用来确认跑的是哪次构建、数据写到哪。
 
 ### 为什么不影响流畅度
 
@@ -167,7 +207,28 @@ conda activate video-player
 python -m unittest discover -s tests -v
 ```
 
-- `tests/test_session.py`：用假引擎替身跑完整恢复链路，覆盖存档容错、异步合并写、退出竞态、文件夹/单文件恢复、暂停与播放状态、片尾断点、用户操作打断恢复、关闭自动恢复；另覆盖**数据根路径**（源码态 / 冻结态 / `VFP_DATA_DIR` 覆盖）与**旧存档搬迁**（不覆盖、不删除、坏存档降级、写入失败容错、无参 `SessionStore()` 自动触发）。
-- `tests/test_video_click.py`：验证点击画面的三条检测通道、去重、按住不放/窗口失焦/光标在控制栏等边界，以及主窗口是否正确接线。
+全部 **136 个单元测试**在 offscreen Qt 平台下运行，约 4 秒，不需要真实 VLC、视频文件或网络。
 
-全部 30 个测试在 offscreen Qt 平台下运行，不需要真实 VLC 或视频文件。此外可用真实 VLC 跑「播放 → 关窗 → 全新进程重开」两轮，确认 `session.json` 落在项目目录内且断点恢复一致。
+| 文件 | 覆盖 |
+| --- | --- |
+| `tests/test_session.py` | 假引擎跑完整恢复链路：存档容错、异步合并写、退出竞态、文件夹 / 单文件恢复、片尾断点、用户打断恢复；数据根（源码态 / 冻结态 / `VFP_DATA_DIR`）与旧存档搬迁 |
+| `tests/test_video_click.py` | 点击画面三条检测通道、去重、按住不放 / 窗口失焦 / 光标在控制栏、主窗口接线 |
+| `tests/test_session_flow.py` | 写盘节流判定、两阶段 seek 状态机、片尾断点、取消 / 中止 / 重试耗尽 |
+| `tests/test_engine.py` | 假 `vlc` 模块验证后台串行队列、heavy / light busy 标记、状态快照、结束事件、异常回调、release 后拒收任务 |
+| `tests/test_playlist.py` | 自然排序、多层目录分组、递归 / 非递归扫描、隐藏目录裁剪、不可读目录容错、播放列表边界 |
+| `tests/test_frames.py` | fps 校准、帧网格 seek、**seek 失败不误减帧序号** |
+| `tests/test_vlc_runtime.py` | 查找优先级、DLL 完整路径 / plugins 目录环境变量、插件缺失与加载失败的可读报错 |
+| `tests/test_app_support.py` | 版本号标题、文件日志幂等 / 滚动 / 不可写降级、启动现场 |
+| `tests/test_build_backup.py` | 模拟 PyInstaller 清空分发目录后的备份 / 恢复、陈旧存档不回放、不覆盖更新目标 |
+
+### 真实 VLC 端到端
+
+`tests/e2e/e2e_session.py` 是**手工脚本**（文件名不以 `test_` 开头，不会被 discover 收集）：两个独立进程分别负责保存与恢复，模拟「今天关掉、明天打开」。测试用的 14 秒 WAV 由标准库即时生成到 `.tmp/e2e/data`，不入库二进制；`APPDATA` 被隔离，绝不碰真实旧存档。
+
+```bash
+conda activate video-player
+python tests/e2e/e2e_session.py save      # 期望 SAVE_OK = True
+python tests/e2e/e2e_session.py restore   # 期望 RESUME_OK = True
+```
+
+可用 `VFP_DATA_DIR` 指定两轮共享的数据根。恢复成功的判据：全新进程里播放位置回到约 8 秒、状态栏出现「已恢复上次观看」。

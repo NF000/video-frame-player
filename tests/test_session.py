@@ -241,7 +241,7 @@ class RestoreTests(unittest.TestCase):
                     patch("ui.main_window.SessionStore", return_value=store):
                 window = MainWindow()
                 window.show()
-                window.init_engine()
+                window.init_engine(background=False)
 
                 ok = _wait_for(
                     lambda: bool(fake.seek_calls)
@@ -285,7 +285,7 @@ class RestoreTests(unittest.TestCase):
                     patch("ui.main_window.SessionStore", return_value=store):
                 window = MainWindow()
                 window.show()
-                window.init_engine()
+                window.init_engine(background=False)
                 window._cancel_restore()
                 ok = _wait_for(lambda: True, timeout=1.2)  # 让定时器全部跑完
                 self.assertTrue(ok)
@@ -307,7 +307,7 @@ class RestoreTests(unittest.TestCase):
                     patch("ui.main_window.SessionStore", return_value=store):
                 window = MainWindow()
                 window.show()
-                window.init_engine()
+                window.init_engine(background=False)
                 _wait_for(lambda: True, timeout=1.2)
                 self.assertEqual(fake.opened_paths, [])
                 window.close()
@@ -329,7 +329,7 @@ class RestoreTests(unittest.TestCase):
                     patch("ui.main_window.SessionStore", return_value=store):
                 window = MainWindow()
                 window.show()
-                window.init_engine()
+                window.init_engine(background=False)
                 ok = _wait_for(
                     lambda: bool(window._restore_label)
                     and window._pending_seek_ms is None,
@@ -356,7 +356,7 @@ class RestoreTests(unittest.TestCase):
                     patch("ui.main_window.SessionStore", return_value=store):
                 window = MainWindow()
                 window.show()
-                window.init_engine()
+                window.init_engine(background=False)
                 ok = _wait_for(
                     lambda: bool(fake.seek_calls)
                     and window._pending_seek_ms is None,

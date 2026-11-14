@@ -87,7 +87,9 @@ def make_window(app: QApplication) -> MainWindow:
     window = MainWindow()
     window.show()
     app.processEvents()
-    window.init_engine()
+    # e2e 脚本用假不了的真实 VLC：保持同步初始化，便于顺序断言保存/恢复。
+    # GUI 入口（main.py）走 background=True，绝不阻塞主线程。
+    window.init_engine(background=False)
     assert window._engine is not None, "VLC 引擎初始化失败"
     return window
 

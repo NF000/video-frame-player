@@ -180,7 +180,7 @@ class MainWindowClickWiringTests(unittest.TestCase):
                 patch("ui.main_window.SessionStore"):
             window = MainWindow()
             window.show()
-            window.init_engine()
+            window.init_engine(background=False)
             window._video._poll_timer.stop()
             self.assertTrue(fake.playing)
             window._video.clicked.emit()

@@ -17,6 +17,10 @@ REM  Runtime data (session.json / logs) lives in dist\VideoFramePlayer, which
 REM  PyInstaller empties on rebuild. backup_runtime.py saves it before the
 REM  build and puts it back afterwards, so viewing history is never lost.
 REM
+REM  PyInstaller also rewrites plugin DLL mtimes, which invalidates VLC's
+REM  official plugins.dat cache and forces a slow full plugin scan on cold
+REM  start. sync_plugin_cache.py restores the original mtimes after the build.
+REM
 REM  All messages are ASCII on purpose: cmd uses the OEM code page by
 REM  default, non-ASCII text in a UTF-8 .bat would render as garbage.
 REM ============================================================
@@ -75,6 +79,14 @@ if errorlevel 1 (
   echo Runtime data is kept in .tmp\build-backup; run backup_runtime.py restore later.
   pause
   exit /b 1
+)
+
+REM PyInstaller rewrites DLL mtimes; restore them so the official plugins.dat
+REM cache hits instead of triggering a full cold plugin scan.
+echo Fixing VLC plugin cache timestamps ...
+"%PY%" "%~dp0sync_plugin_cache.py" "%PROJ%\dist\VideoFramePlayer\_internal\plugins"
+if errorlevel 1 (
+  echo [WARN] Plugin cache timestamp sync failed; cold start may be slow.
 )
 
 echo Restoring runtime data ...

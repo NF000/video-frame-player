@@ -30,6 +30,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,10 @@ class VlcEngine:
     """libvlc 的线程安全封装：后台串行执行 + 状态快照缓存。"""
 
     def __init__(self, video_win_id: int) -> None:
+        # 分段计时：libvlc_new() 冷启动会加载 plugins/ 下数百个 DLL，
+        # 实测隔天首次启动可达 78 秒。没有这段日志就只能看到「启动日志
+        # 之后一片空白」，无法判断是 DLL 定位、import 还是插件扫描慢。
+        t0 = time.perf_counter()
         # 顺序关键：先准备 DLL 搜索路径，再 import vlc
         from . import vlc_runtime
 
@@ -53,11 +58,13 @@ class VlcEngine:
             self.lib_dir, self.plugins_dir = vlc_runtime.prepare()
         except vlc_runtime.VLCRuntimeNotFound as exc:
             raise EngineError(str(exc)) from exc
+        t1 = time.perf_counter()
 
         try:
             import vlc
         except Exception as exc:
             raise EngineError(f"python-vlc 导入失败: {exc}") from exc
+        t2 = time.perf_counter()
 
         self._vlc = vlc
         self._instance = None
@@ -72,19 +79,30 @@ class VlcEngine:
                 "--no-snapshot-preview",
                 "--quiet",
             )
+            t3 = time.perf_counter()
             if self._instance is None:
                 raise EngineError(
                     "libvlc 实例创建失败。最常见原因是 libvlc.dll 与 Python "
                     "位数不一致（两者都必须是 64 位）。"
                 )
             self._player = self._instance.media_player_new()
+            t4 = time.perf_counter()
             if self._player is None:
                 raise EngineError("media_player_new() 返回空对象")
             self._player.set_hwnd(int(video_win_id))
+            t5 = time.perf_counter()
         except EngineError:
             raise
         except Exception as exc:
             raise EngineError(f"VLC 初始化失败: {exc}") from exc
+
+        logger.info(
+            "VLC 引擎构造耗时 [%s]: 定位/加载 %.2fs | import vlc %.2fs | "
+            "libvlc_new %.2fs | media_player_new %.2fs | set_hwnd %.2fs "
+            "| 合计 %.2fs",
+            threading.current_thread().name,
+            t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t5 - t0,
+        )
 
         # ---- 状态快照：worker 写、主线程读，读写都在锁内且不含 libvlc 调用 ----
         self._state_lock = threading.Lock()

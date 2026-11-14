@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 APP_NAME = "Windows 桌面视频播放器"
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 def window_title(media: str = "") -> str:

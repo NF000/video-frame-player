@@ -70,6 +70,7 @@ SEEK_STEP_MS = 5000   # 播放态方向键一次跳转 5 秒
 PLAYLIST_WIDTH = 260  # 左侧播放列表固定宽度（需容纳子文件夹层级路径）
 TICK_INTERVAL_MS = 200  # 状态刷新周期
 UI_STALL_WARN_MS = 2000  # 两次 UI 刷新间隔超过它就在日志里留下卡顿证据
+BOOT_PROGRESS_MS = 2000  # VLC 后台初始化期间，每隔多久写一条等待日志
 
 # 观看记录的节流 / 恢复常量与纯状态机都在 ui/session_flow.py。
 # 上面 import 进来，使 ui.main_window.<NAME> 仍可访问（测试与调试用），
@@ -116,6 +117,18 @@ class _ScanBridge(QObject):
     finished = Signal(object)
 
 
+class _BootBridge(QObject):
+    """把后台线程里构造好的 VLC 引擎（或失败原因）送回 GUI 主线程。
+
+    libvlc_new() 冷启动要加载 plugins/ 下 360 个 DLL，实测隔天首次启动
+    耗时 78 秒。以前它在 GUI 主线程里同步执行，窗口必然「未响应」。
+    现在构造放后台线程，结果通过 queued signal 回主线程接线。
+    """
+
+    ready = Signal(object)     # VlcEngine
+    failed = Signal(str)       # 可读的错误文本
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -137,6 +150,14 @@ class MainWindow(QMainWindow):
         self._end_bridge: _EndBridge | None = None
         self._highlighted_row = -1  # 当前加粗的列表行，用于切换时局部刷新
         self._last_tick_at = 0.0    # 心跳：UI 主线程被阻塞时留日志证据
+
+        # ---- VLC 后台引导状态 ----
+        self._engine_boot_started = False
+        self._engine_boot_done = False
+        self._closing = False
+        self._boot_bridge: _BootBridge | None = None
+        self._boot_timer: QTimer | None = None
+        self._boot_started_at = 0.0
 
         # ---- 观看记录状态 ----
         self._session = SessionStore()
@@ -300,10 +321,93 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Escape"), self, self._exit_fullscreen)
 
     # ---------------- 引擎 ----------------
-    def init_engine(self) -> None:
-        """在窗口 show() 之后调用：此时视频 widget 的原生句柄才有效。"""
+    def init_engine(self, *, background: bool = True) -> None:
+        """在窗口 show() 之后调用：此时视频 widget 的原生句柄才有效。
+
+        ``background=True``（GUI 入口默认）把 ``VlcEngine`` 的构造放到后台
+        线程：``libvlc_new()`` 冷启动要加载 plugins/ 下 360 个 DLL，实测
+        隔天首次启动 78 秒；放在 GUI 主线程会直接把窗口变成「未响应」。
+        构造结果通过 ``_BootBridge`` 的 queued signal 回主线程接线，等待
+        期间主线程照常跑事件循环，并可写进度日志。
+
+        ``background=False`` 只给单元测试 / e2e 脚本用：假引擎构造是瞬时
+        的，同步执行便于断言。
+        """
+        if self._engine_boot_started:
+            return
+        self._engine_boot_started = True
+        self._boot_started_at = time.monotonic()
+        win_id = int(self._video.win_id())   # winId() 必须在 GUI 线程取
+
+        if not background:
+            try:
+                engine = VlcEngine(win_id)
+            except Exception as exc:
+                self._fail_engine_init(str(exc))
+            else:
+                self._finish_engine_init(engine)
+            return
+
+        self._boot_bridge = _BootBridge()
+        self._boot_bridge.ready.connect(self._finish_engine_init)
+        self._boot_bridge.failed.connect(self._fail_engine_init)
+        self.statusBar().showMessage(
+            "正在初始化播放器（首次启动加载插件可能需要几十秒）…"
+        )
+        self._start_boot_watchdog()
+        logger.info("VLC 引擎已在后台线程开始初始化，GUI 主线程保持响应")
+        threading.Thread(
+            target=self._boot_engine,
+            args=(win_id, self._boot_bridge),
+            name="vlc-engine-boot",
+            daemon=True,
+        ).start()
+
+    def _boot_engine(self, win_id: int, bridge: _BootBridge) -> None:
+        """后台线程：只构造引擎，绝不触碰任何 QWidget。"""
         try:
-            self._engine = VlcEngine(self._video.win_id())
+            engine = VlcEngine(win_id)
+        except Exception as exc:
+            logger.exception("VLC 引擎后台初始化失败")
+            bridge.failed.emit(str(exc))
+        else:
+            bridge.ready.emit(engine)
+
+    def _start_boot_watchdog(self) -> None:
+        """初始化期间定时写进度：即使卡住也留下时间线，而不是日志空白。"""
+        self._boot_timer = QTimer(self)
+        self._boot_timer.setInterval(BOOT_PROGRESS_MS)
+        self._boot_timer.timeout.connect(self._boot_progress)
+        self._boot_timer.start()
+
+    def _boot_progress(self) -> None:
+        if self._engine_boot_done:
+            self._stop_boot_watchdog()
+            return
+        logger.info(
+            "VLC 初始化进行中：已等待 %.1f s（后台加载插件，界面可响应）",
+            time.monotonic() - self._boot_started_at,
+        )
+
+    def _stop_boot_watchdog(self) -> None:
+        if self._boot_timer is not None:
+            self._boot_timer.stop()
+            self._boot_timer = None
+
+    def _finish_engine_init(self, engine: VlcEngine) -> None:
+        """主线程槽：把后台构造好的引擎接进 UI。"""
+        self._engine_boot_done = True
+        self._stop_boot_watchdog()
+        if self._closing:
+            # 用户在初始化没结束时关窗：后到的引擎不能再接进已销毁的 UI
+            logger.info("窗口已关闭，释放后到的 VLC 引擎")
+            try:
+                engine.release()
+            except Exception as exc:
+                logger.debug("释放后到引擎失败: %s", exc)
+            return
+        try:
+            self._engine = engine
             self._grid = FrameGrid(self._engine)
             self._engine.set_volume(self._last_volume)
 
@@ -324,22 +428,30 @@ class MainWindow(QMainWindow):
 
             # 双保险：libvlc 结束事件 + 定时轮询，都汇到 _try_auto_advance()
             self._engine.set_end_reached_callback(_on_vlc_end)
-            logger.info("VLC 运行时就绪: %s", self._engine.lib_dir)
+            logger.info(
+                "VLC 运行时就绪: %s（后台初始化耗时 %.2f s）",
+                self._engine.lib_dir, time.monotonic() - self._boot_started_at,
+            )
             self.statusBar().showMessage(HINT)
 
             # 恢复延后：首帧已经画出来、引擎就绪之后再读记录/扫目录
             QTimer.singleShot(RESTORE_DELAY_MS, self._restore_session)
-        except EngineError as exc:
-            self._engine = None
-            self._grid = None
-            logger.error("VLC 运行时错误: %s", exc)
-            QMessageBox.critical(self, "VLC 运行时错误", str(exc))
-            self.statusBar().showMessage("VLC 不可用，请检查 vendor/vlc/ 目录")
         except Exception as exc:
             self._engine = None
             self._grid = None
-            logger.exception("引擎初始化异常")
+            logger.exception("引擎接线异常")
             QMessageBox.critical(self, "初始化失败", f"未预期的错误: {exc}")
+
+    def _fail_engine_init(self, message: str) -> None:
+        self._engine_boot_done = True
+        self._stop_boot_watchdog()
+        self._engine = None
+        self._grid = None
+        logger.error("VLC 运行时错误: %s", message)
+        if self._closing:
+            return
+        QMessageBox.critical(self, "VLC 运行时错误", message)
+        self.statusBar().showMessage("VLC 不可用，请检查 vendor/vlc/ 目录")
 
     # ---------------- 打开单个视频 ----------------
     def _on_open_clicked(self) -> None:
@@ -361,7 +473,14 @@ class MainWindow(QMainWindow):
         真正依赖新媒体的 fps 校准放到 _on_engine_opened() 里做。
         """
         if self._engine is None or self._grid is None:
-            QMessageBox.critical(self, "无法打开", "VLC 运行时未就绪，请检查 vendor/vlc/ 目录。")
+            if self._engine_boot_started and not self._engine_boot_done:
+                QMessageBox.information(
+                    self, "正在初始化", "播放器仍在加载 VLC 插件，请稍候再打开视频。"
+                )
+            else:
+                QMessageBox.critical(
+                    self, "无法打开", "VLC 运行时未就绪，请检查 vendor/vlc/ 目录。"
+                )
             return
         if not self._flow.restoring:
             # 用户主动打开内容：放弃尚未完成的启动恢复
@@ -1044,6 +1163,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         logger.info("=== 退出 %s v%s ===", app_meta.APP_NAME, app_meta.__version__)
+        self._closing = True
+        self._stop_boot_watchdog()
         try:
             self._timer.stop()
             self._save_timer.stop()

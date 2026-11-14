@@ -29,11 +29,11 @@ def main() -> int:
         app.setApplicationVersion(app_meta.__version__)
         window = MainWindow()
         window.show()
-        # 先让 Qt 把窗口真正绘制出来：VLC 初始化（加载 360 个插件）期间
-        # 至少要让用户看到界面，而不是一片空白的"未响应"窗口
+        # 先让 Qt 把窗口真正绘制出来：视频 widget 的原生句柄此时才有效。
+        # init_engine() 会把 VLC 实例创建（冷启动加载 360 个插件 DLL，可能
+        # 几十秒）丢到后台线程，主线程立刻进入事件循环，窗口不会「未响应」。
         app.processEvents()
-        # 必须在 show() 之后初始化引擎：此时视频 widget 的原生窗口句柄才有效
-        window.init_engine()
+        window.init_engine(background=True)
         return app.exec()
     except Exception as exc:
         logging.exception("程序启动失败")

@@ -4,9 +4,10 @@
 
 仓库：<https://github.com/NF000/video-frame-player>
 
-> 当前版本 **0.3.0**（唯一来源 `player/app_meta.py`）。窗口标题始终带版本号，
+> 当前版本 **0.3.1**（唯一来源 `player/app_meta.py`）。窗口标题始终带版本号，
 > 可一眼确认运行的是不是最新一次构建；打包 exe 也用同一版本号写启动日志。
-> 0.3.0 起 VLC 实例创建移到后台线程，冷启动不再让窗口「未响应」。
+> 0.3.0 起 VLC 实例创建移到后台线程，冷启动不再让窗口「未响应」；
+> 0.3.1 起打包时自动修复 VLC 插件缓存，冷启动不再需要全量扫描 360 个 DLL。
 
 ## 功能
 
@@ -76,6 +77,12 @@ build\build_exe.bat
 python build/backup_runtime.py restore
 ```
 
+**重打包也不会破坏 VLC 插件缓存。** 官方 `plugins.dat` 记录的是插件 DLL 的 mtime / size；PyInstaller 复制时会把 DLL 的 mtime 改成打包时刻，缓存随之失效，libvlc 启动时只能逐个 `LoadLibrary` 重建 module bank（Windows 上会触发 Defender 对「首次见到」的 DLL 做阻塞式扫描，冷启动可达几十秒）。因此 `build_exe.bat` 在 PyInstaller 成功后调用 `build\sync_plugin_cache.py`，把分发目录里每个插件 DLL 的 mtime 同步回 `vendor\vlc\plugins\` 原值，并确保 `plugins.dat` 与官方缓存字节一致。全新打包目录冷启动实测 `libvlc_new` **126.0s → 0.049s**（同一批文件，同步前后各跑一次）、真实 exe 后台初始化 0.12s，且**不删任何插件、不丢任何格式**。手动用了别的 `--distpath` 时补跑一次即可：
+
+```bash
+python build/sync_plugin_cache.py <实际分发目录>/_internal/plugins
+```
+
 > **改完源码一定要重新打包。** `dist\` 里的 exe 是上次打包时的快照，不会随源码自动更新。改了功能却仍运行旧 exe，会表现为「新功能没生效」。可用 `VideoFramePlayer.exe` 的修改时间确认是否为最新一次打包产物。
 
 打包用哪个 Python，按以下优先级自动选择，脚本里不再写死任何本机路径：
@@ -110,8 +117,9 @@ ui/session_flow.py          写盘节流 + 断点恢复状态机（纯逻辑，�
 ui/main_window.py           主窗口、控件、快捷键、拖拽、自动续播、VLC 后台引导与信号接线
 ui/video_widget.py          原生窗口句柄 + 点击画面检测
 build/build_exe.spec        PyInstaller 配置（onedir + VLC datas）
-build/build_exe.bat         一键打包（含运行数据备份 / 恢复）
+build/build_exe.bat         一键打包（运行数据备份 / 恢复 + 插件缓存修复）
 build/backup_runtime.py     打包前后搬运 session.json 与 logs
+build/sync_plugin_cache.py  打包后同步插件 DLL mtime，让官方 plugins.dat 命中
 tests/                      单元测试（假引擎 + offscreen Qt，无需真实 VLC）
 tests/e2e/e2e_session.py    真实 VLC 两进程断点验证（手工运行）
 requirements.txt            pip 依赖
@@ -141,7 +149,7 @@ Windows 上 VLC 会把视频输出嵌成 Qt 的**原生子窗口**，vout 线程
 
 ### 启动阶段（0.3.0 起）
 
-**这是「刚打开就未响应」的真正原因。** `libvlc_new()` 首次要扫描并加载 `plugins\` 下 360 个 DLL，隔天冷启动实测 78 秒（刚打包完、文件还在系统缓存时只要 0.24 秒，所以早期没复现）。0.2.0 把这一步放在 GUI 主线程同步执行，主线程被占死，窗口自然显示「未响应」——**此时连卡顿心跳定时器都跑不起来，日志里只有一段空白**。
+**这是「刚打开就未响应」的真正原因。** VLC 3.0 的 `libvlc_new()` 会同步构建完整 module bank；插件缓存失效时要逐个 `LoadLibrary` 扫描 `plugins\` 下 360 个 DLL，隔天冷启动实测 78 秒（刚打包完、文件还在系统缓存时只要 0.24 秒，所以早期没复现）。0.2.0 把这一步放在 GUI 主线程同步执行，主线程被占死，窗口自然显示「未响应」——**此时连卡顿心跳定时器都跑不起来，日志里只有一段空白**。自 0.3.1 起缓存由打包脚本修复，这一步通常只要 0.1 秒量级，详见下一节。
 
 现在 `MainWindow.init_engine(background=True)`（`main.py` 的 GUI 入口默认）只在主线程取一次视频窗口句柄，随后把 `VlcEngine` 的整个构造丢到 `vlc-engine-boot` 后台线程：
 
@@ -152,6 +160,21 @@ Windows 上 VLC 会把视频输出嵌成 Qt 的**原生子窗口**，vout 线程
 | `FrameGrid` / 回调接线 / 启动恢复 | GUI 主线程 | 通过 `_BootBridge` 的 queued signal 回主线程执行 |
 
 等待期间主线程每 2 秒写一条 `VLC 初始化进行中：已等待 x.x s`，就绪后写 `VLC 运行时就绪 ...（后台初始化耗时 x.xx s）`；窗口在初始化完成前关掉时，后到的引擎会被直接 `release()`，不会接进已销毁的 UI。单元测试 / e2e 脚本用 `init_engine(background=False)` 保持同步语义，便于断言。
+
+### 插件缓存（0.3.1 起）
+
+`vendor/vlc/plugins/plugins.dat`（309KB）是官方 VLC 便携包自带的 module bank 缓存，每个条目都与同目录 DLL 的 mtime / size 绑定。PyInstaller 复制 `plugins\` 时会重写所有 DLL 的 mtime，缓存却字节不变 → libvlc 启动时打出 360 条 `stale plugins cache: modified ...`，缓存 100% 失效 → 全量 `LoadLibrary` → Windows Defender 对每个「首次见到」的 DLL 做阻塞式实时扫描。这才是冷启动几十秒的真正触发条件（不是某个重插件，也不是 CPU）。
+
+`build/sync_plugin_cache.py` 在打包后把 mtime 同步回源值并校验缓存文件，让 `CacheLoad` 直接命中。本机实测：全新打包目录 `stale` 报错 360 → 0、`libvlc_new` 冷态 **126.0s → 0.049s**（热态 0.315s → 0.046s）、真实 exe 后台初始化 **0.12s**、真实 WAV 播放 2401ms 零错误（缓存命中不会丢解码器）。缓存生效时 VLC 只在真正用到某模块时才加载它，所以格式支持一个不少。
+
+排查缓存是否生效，可用 `--verbose=2` 建一次实例看有没有 `stale plugins cache`：
+
+```bash
+python .tmp/diag/probe_plugin_cache.py <分发目录>/_internal <分发目录>/_internal/plugins 2> vlc.log
+grep -ci "stale plugins cache" vlc.log
+```
+
+> 探针在 `.tmp/`、不入库。`vlc-cache-gen.exe` 直接对打包目录运行只会生成 24 字节空缓存，不能替代 mtime 同步；删掉 `plugins.dat` 则必定走全量扫描。
 
 ## 日志与排障
 
@@ -165,13 +188,13 @@ Windows 上 VLC 会把视频输出嵌成 Qt 的**原生子窗口**，vout 线程
 
 启动会写一份现场：版本号、Python 版本、系统、是否冻结态、数据根、日志 / 存档路径及关键环境变量；引擎就绪后记录 VLC 运行时目录，退出再写一条分隔线，方便按会话切分。
 
-**VLC 构造分段耗时**：引擎构造完写一条 `VLC 引擎构造耗时 [线程名]: 定位/加载 … | import vlc … | libvlc_new … | media_player_new … | set_hwnd … | 合计 …`。哪一段慢一目了然——通常 `libvlc_new` 占绝大部分（冷启动磁盘 / 杀软扫描 360 个插件 DLL）。后台等待期间还有每 2 秒一条 `VLC 初始化进行中`，所以启动再慢也不会出现「日志一片空白、不知道卡在哪」。
+**VLC 构造分段耗时**：引擎构造完写一条 `VLC 引擎构造耗时 [线程名]: 定位/加载 … | import vlc … | libvlc_new … | media_player_new … | set_hwnd … | 合计 …`。哪一段慢一目了然——若 `libvlc_new` 异常偏大，多半是插件缓存失效导致冷启动磁盘 / 杀软扫描 360 个插件 DLL（见「插件缓存」一节）。后台等待期间还有每 2 秒一条 `VLC 初始化进行中`，所以启动再慢也不会出现「日志一片空白、不知道卡在哪」。
 
 **UI 卡顿心跳**：200ms 刷新定时器在每一拍开头检查距上次刷新的间隔，超过 2 秒就写一条 `UI 主线程疑似卡顿` 的 WARNING 并带上停顿毫秒数。即使没开外部诊断工具，卡过一次也会留下证据（系统休眠 / 断点调试也可能触发，看时间戳即可分辨）。注意：如果主线程被彻底占死，这一拍要等恢复后才写得出，所以「启动日志后面长时间空白」本身也是同步阻塞的线索。
 
 遇到「未响应」时：
 
-1. 先看窗口标题的版本号；**0.2.0 及更早**的启动阶段卡顿是已知问题，换 0.3.0+ 的构建即可；
+1. 先看窗口标题的版本号；**0.2.0 及更早**的启动阶段卡顿是已知问题，换 0.3.1+ 的构建即可；若新版仍慢，按「插件缓存」一节检查 stale 报错；
 2. 别强杀，等 2–3 秒让它自己恢复，打开上表的 `app.log`，找 `VLC 引擎构造耗时`（启动慢）与 `UI 主线程疑似卡顿`（运行中卡），连同前后 WARNING / ERROR 记下时间点；
 3. 需要线程级堆栈时，用本机 `.tmp/diag/watch_freeze.py` 配合 `.tmp/tools/pyspy/py-spy.exe` 在卡住时 attach 打包 exe，把 dump 结果一起留档（这两个是本机诊断工具，位于 `.tmp/`，不入库）；
 4. 重打包时日志由 `build_exe.bat` 自动备份，不会因 PyInstaller 清空目录而丢失。
@@ -224,7 +247,7 @@ conda activate video-player
 python -m unittest discover -s tests -v
 ```
 
-全部 **142 个单元测试**在 offscreen Qt 平台下运行，约 4 秒，不需要真实 VLC、视频文件或网络。
+全部 **150 个单元测试**在 offscreen Qt 平台下运行，约 4 秒，不需要真实 VLC、视频文件或网络。
 
 | 文件 | 覆盖 |
 | --- | --- |
@@ -237,6 +260,7 @@ python -m unittest discover -s tests -v
 | `tests/test_vlc_runtime.py` | 查找优先级、DLL 完整路径 / plugins 目录环境变量、插件缺失与加载失败的可读报错 |
 | `tests/test_app_support.py` | 版本号标题、文件日志幂等 / 滚动 / 不可写降级、启动现场 |
 | `tests/test_build_backup.py` | 模拟 PyInstaller 清空分发目录后的备份 / 恢复、陈旧存档不回放、不覆盖更新目标 |
+| `tests/test_sync_plugin_cache.py` | 模拟 PyInstaller 改掉 DLL mtime 后的缓存修复：时间戳同步、缓存字节一致、幂等、内容不变、缺失容错 |
 | `tests/test_engine_boot.py` | VLC 在后台线程构造、`init_engine()` 立即返回不阻塞 GUI、成功 / 失败信号接线、等待进度日志、关窗竞态释放后到引擎、同步模式兼容 |
 
 ### 真实 VLC 端到端

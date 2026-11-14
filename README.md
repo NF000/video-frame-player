@@ -4,8 +4,9 @@
 
 仓库：<https://github.com/NF000/video-frame-player>
 
-> 当前版本 **0.2.0**（唯一来源 `player/app_meta.py`）。窗口标题始终带版本号，
+> 当前版本 **0.3.0**（唯一来源 `player/app_meta.py`）。窗口标题始终带版本号，
 > 可一眼确认运行的是不是最新一次构建；打包 exe 也用同一版本号写启动日志。
+> 0.3.0 起 VLC 实例创建移到后台线程，冷启动不再让窗口「未响应」。
 
 ## 功能
 
@@ -19,7 +20,7 @@
 | 拖拽 | 拖入视频文件（自动把同目录视频排成列表）或拖入文件夹（递归载入全部视频） |
 | 界面 | 单窗口 + 左侧播放列表，窗口可自由缩放，`F` 全屏 / `Esc` 退出 |
 | 断点续播 | 自动记住上次的文件夹 / 视频 / 播放位置 / 倍速与音量，下次打开接着看；记录存**项目目录**、不写 C 盘（详见「观看记录」章节） |
-| 流畅性 | **UI 主线程零 libvlc 调用**：所有 VLC 操作（含状态查询）都在后台线程串行执行，每 50ms 采一份状态快照供界面读取；切换视频、载入数百个文件、点击 / 快进都不会让界面「未响应」（详见「界面流畅性设计」） |
+| 流畅性 | **UI 主线程零 libvlc 调用**：连引擎构造（`libvlc_new` 冷启动加载 360 个插件 DLL，实测可达 78 秒）都在后台线程；运行时所有 VLC 操作（含状态查询）在唯一 worker 串行执行，每 50ms 采一份状态快照供界面读取；启动、切换视频、载入数百个文件、点击 / 快进都不会让界面「未响应」（详见「界面流畅性设计」） |
 | 可观测性 | 项目内滚动文件日志、启动现场、UI 卡顿心跳告警；窗口标题带版本号，随时能确认跑的是哪次构建（详见「日志与排障」） |
 
 ## 操作方式
@@ -97,16 +98,16 @@ python build/backup_runtime.py restore
 ## 目录结构
 
 ```
-main.py                     程序入口（日志初始化 → Qt → 引擎）
+main.py                     程序入口（日志初始化 → Qt → 后台引导引擎）
 player/app_meta.py          版本号 / 窗口标题的唯一来源
 player/log_setup.py         控制台 + 项目内滚动文件日志、启动现场
 player/vlc_runtime.py       VLC 运行时定位与加载（必须在 import vlc 之前）
-player/engine.py            后台串行 libvlc 引擎 + 50ms 状态快照（UI 主线程零 VLC 调用）
+player/engine.py            后台串行 libvlc 引擎 + 50ms 状态快照 + 构造分段计时（UI 主线程零 VLC 调用）
 player/frames.py            帧网格与单帧步进
 player/playlist.py          递归扫描、自然排序、播放列表
 player/session.py           观看记录：路径解析 / 旧存档搬迁 / 容错读写 / 后台合并写 / 原子替换
 ui/session_flow.py          写盘节流 + 断点恢复状态机（纯逻辑，可脱离 Qt/VLC 单测）
-ui/main_window.py           主窗口、控件、快捷键、拖拽、自动续播（UI 胶水）
+ui/main_window.py           主窗口、控件、快捷键、拖拽、自动续播、VLC 后台引导与信号接线
 ui/video_widget.py          原生窗口句柄 + 点击画面检测
 build/build_exe.spec        PyInstaller 配置（onedir + VLC datas）
 build/build_exe.bat         一键打包（含运行数据备份 / 恢复）
@@ -138,6 +139,20 @@ Windows 上 VLC 会把视频输出嵌成 Qt 的**原生子窗口**，vout 线程
 >
 > 断点恢复的状态机已抽到 `ui/session_flow.py`：写盘节流判定、两阶段 seek、重试计数、扫描 token、用户取消都是不依赖 Qt / libvlc 的纯 Python 类，可单独单测；`MainWindow` 只按它给出的动作调用引擎与定时器。
 
+### 启动阶段（0.3.0 起）
+
+**这是「刚打开就未响应」的真正原因。** `libvlc_new()` 首次要扫描并加载 `plugins\` 下 360 个 DLL，隔天冷启动实测 78 秒（刚打包完、文件还在系统缓存时只要 0.24 秒，所以早期没复现）。0.2.0 把这一步放在 GUI 主线程同步执行，主线程被占死，窗口自然显示「未响应」——**此时连卡顿心跳定时器都跑不起来，日志里只有一段空白**。
+
+现在 `MainWindow.init_engine(background=True)`（`main.py` 的 GUI 入口默认）只在主线程取一次视频窗口句柄，随后把 `VlcEngine` 的整个构造丢到 `vlc-engine-boot` 后台线程：
+
+| 阶段 | 所在线程 | 表现 |
+| --- | --- | --- |
+| 窗口 show / 事件循环 | GUI 主线程 | 立即可见、可拖动、可关闭，状态栏提示「正在初始化播放器」 |
+| `vlc_runtime.prepare()` → `import vlc` → `libvlc_new()` → `set_hwnd()` | `vlc-engine-boot` 后台线程 | 耗时全在这里，主线程零阻塞 |
+| `FrameGrid` / 回调接线 / 启动恢复 | GUI 主线程 | 通过 `_BootBridge` 的 queued signal 回主线程执行 |
+
+等待期间主线程每 2 秒写一条 `VLC 初始化进行中：已等待 x.x s`，就绪后写 `VLC 运行时就绪 ...（后台初始化耗时 x.xx s）`；窗口在初始化完成前关掉时，后到的引擎会被直接 `release()`，不会接进已销毁的 UI。单元测试 / e2e 脚本用 `init_engine(background=False)` 保持同步语义，便于断言。
+
 ## 日志与排障
 
 打包 exe 是 `console=False` 的 GUI 程序，`stderr` 没有控制台可去。因此 `main.py` 在构造 Qt / VLC 之前先装日志：控制台 INFO、文件 DEBUG，UTF-8，2MB × 3 份滚动。
@@ -150,12 +165,14 @@ Windows 上 VLC 会把视频输出嵌成 Qt 的**原生子窗口**，vout 线程
 
 启动会写一份现场：版本号、Python 版本、系统、是否冻结态、数据根、日志 / 存档路径及关键环境变量；引擎就绪后记录 VLC 运行时目录，退出再写一条分隔线，方便按会话切分。
 
-**UI 卡顿心跳**：200ms 刷新定时器在每一拍开头检查距上次刷新的间隔，超过 2 秒就写一条 `UI 主线程疑似卡顿` 的 WARNING 并带上停顿毫秒数。即使没开外部诊断工具，卡过一次也会留下证据（系统休眠 / 断点调试也可能触发，看时间戳即可分辨）。
+**VLC 构造分段耗时**：引擎构造完写一条 `VLC 引擎构造耗时 [线程名]: 定位/加载 … | import vlc … | libvlc_new … | media_player_new … | set_hwnd … | 合计 …`。哪一段慢一目了然——通常 `libvlc_new` 占绝大部分（冷启动磁盘 / 杀软扫描 360 个插件 DLL）。后台等待期间还有每 2 秒一条 `VLC 初始化进行中`，所以启动再慢也不会出现「日志一片空白、不知道卡在哪」。
+
+**UI 卡顿心跳**：200ms 刷新定时器在每一拍开头检查距上次刷新的间隔，超过 2 秒就写一条 `UI 主线程疑似卡顿` 的 WARNING 并带上停顿毫秒数。即使没开外部诊断工具，卡过一次也会留下证据（系统休眠 / 断点调试也可能触发，看时间戳即可分辨）。注意：如果主线程被彻底占死，这一拍要等恢复后才写得出，所以「启动日志后面长时间空白」本身也是同步阻塞的线索。
 
 遇到「未响应」时：
 
-1. 别强杀，等 2–3 秒让它自己恢复；
-2. 打开上表的 `app.log`，找 `UI 主线程疑似卡顿` 及前后的 WARNING / ERROR，记下时间点；
+1. 先看窗口标题的版本号；**0.2.0 及更早**的启动阶段卡顿是已知问题，换 0.3.0+ 的构建即可；
+2. 别强杀，等 2–3 秒让它自己恢复，打开上表的 `app.log`，找 `VLC 引擎构造耗时`（启动慢）与 `UI 主线程疑似卡顿`（运行中卡），连同前后 WARNING / ERROR 记下时间点；
 3. 需要线程级堆栈时，用本机 `.tmp/diag/watch_freeze.py` 配合 `.tmp/tools/pyspy/py-spy.exe` 在卡住时 attach 打包 exe，把 dump 结果一起留档（这两个是本机诊断工具，位于 `.tmp/`，不入库）；
 4. 重打包时日志由 `build_exe.bat` 自动备份，不会因 PyInstaller 清空目录而丢失。
 
@@ -207,7 +224,7 @@ conda activate video-player
 python -m unittest discover -s tests -v
 ```
 
-全部 **136 个单元测试**在 offscreen Qt 平台下运行，约 4 秒，不需要真实 VLC、视频文件或网络。
+全部 **142 个单元测试**在 offscreen Qt 平台下运行，约 4 秒，不需要真实 VLC、视频文件或网络。
 
 | 文件 | 覆盖 |
 | --- | --- |
@@ -220,10 +237,11 @@ python -m unittest discover -s tests -v
 | `tests/test_vlc_runtime.py` | 查找优先级、DLL 完整路径 / plugins 目录环境变量、插件缺失与加载失败的可读报错 |
 | `tests/test_app_support.py` | 版本号标题、文件日志幂等 / 滚动 / 不可写降级、启动现场 |
 | `tests/test_build_backup.py` | 模拟 PyInstaller 清空分发目录后的备份 / 恢复、陈旧存档不回放、不覆盖更新目标 |
+| `tests/test_engine_boot.py` | VLC 在后台线程构造、`init_engine()` 立即返回不阻塞 GUI、成功 / 失败信号接线、等待进度日志、关窗竞态释放后到引擎、同步模式兼容 |
 
 ### 真实 VLC 端到端
 
-`tests/e2e/e2e_session.py` 是**手工脚本**（文件名不以 `test_` 开头，不会被 discover 收集）：两个独立进程分别负责保存与恢复，模拟「今天关掉、明天打开」。测试用的 14 秒 WAV 由标准库即时生成到 `.tmp/e2e/data`，不入库二进制；`APPDATA` 被隔离，绝不碰真实旧存档。
+`tests/e2e/e2e_session.py` 是**手工脚本**（文件名不以 `test_` 开头，不会被 discover 收集）：两个独立进程分别负责保存与恢复，模拟「今天关掉、明天打开」。测试用的 14 秒 WAV 由标准库即时生成到 `.tmp/e2e/data`，不入库二进制；`VFP_DATA_DIR` 与 `APPDATA` 都被隔离，绝不碰真实旧存档。脚本用 `init_engine(background=False)` 同步初始化真实 VLC 便于顺序断言，GUI 入口才走后台引导。
 
 ```bash
 conda activate video-player

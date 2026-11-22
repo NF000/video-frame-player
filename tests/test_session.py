@@ -44,7 +44,7 @@ def _wait_for(predicate, timeout: float = 5.0, step: float = 0.01) -> bool:
 
 
 class FakeEngine:
-    """记录调用、不碰 libvlc 的引擎替身。"""
+    """记录调用、不碰真实播放引擎的替身。"""
 
     def __init__(self, win_id: int) -> None:
         self.lib_dir = "fake-vlc"
@@ -55,6 +55,8 @@ class FakeEngine:
         self._time_ms = 0
         self._on_opened = None
         self._on_error = None
+        self._ended = False
+        self._error = False
 
     # ---- 引擎初始化会调用 ----
     def set_callbacks(self, on_opened=None, on_error=None) -> None:
@@ -84,7 +86,17 @@ class FakeEngine:
         return not self.playing
 
     def is_end_reached(self) -> bool:
-        return False
+        return self._ended
+
+    def is_error(self) -> bool:
+        return self._error
+
+    def replay(self) -> None:
+        # 从头重播：Ended 状态下 UI 会调用它
+        self._ended = False
+        self._time_ms = 0
+        self.playing = True
+        self.replay_calls = getattr(self, "replay_calls", 0) + 1
 
     def get_fps(self) -> float:
         return 0.0
@@ -137,6 +149,7 @@ class SessionStoreTests(unittest.TestCase):
         self.store = SessionStore(self.path)
 
     def tearDown(self) -> None:
+        self.store.close()   # 停掉本用例的 session-writer，避免线程累积
         self._tmp.cleanup()
 
     def test_flush_is_synchronous_and_atomic(self) -> None:
@@ -238,26 +251,27 @@ class RestoreTests(unittest.TestCase):
 
             fake = FakeEngine(0)
             with patch("ui.main_window.VlcEngine", return_value=fake), \
-                    patch("ui.main_window.SessionStore", return_value=store):
+                    patch("ui.session_controller.SessionStore", return_value=store):
                 window = MainWindow()
                 window.show()
                 window.init_engine(background=False)
 
                 ok = _wait_for(
                     lambda: bool(fake.seek_calls)
-                    and window._pending_seek_ms is None,
+                    and window.session.pending_seek_ms is None,
                     timeout=6.0,
                 )
                 self.assertTrue(ok, "断点恢复 seek 未完成")
 
-                self.assertEqual(window._playlist.size, 3)
-                self.assertEqual(window._playlist.index, 1)
+                self.assertEqual(window.playlist.size, 3)
+                self.assertEqual(window.playlist.index, 1)
                 self.assertEqual(fake.opened_paths[0][0], str(target))
                 self.assertEqual(fake.seek_calls[-1], 45000)
                 self.assertEqual(fake.pause_calls, 1, "退出时是暂停态，恢复后应保持暂停")
-                self.assertEqual(window._rate_box.currentIndex(), 2)  # 2x
-                self.assertEqual(window._last_volume, 55)
-                self.assertTrue(window._muted)
+                # 用宿主公开接口断言偏好回填，不再读 _rate_box / _last_volume 这类私有属性
+                self.assertEqual(window.rate_value(), 2.0)    # 2x
+                self.assertEqual(window.volume_value(), 55)
+                self.assertTrue(window.muted_value())
                 self.assertIn("已恢复上次观看", window.statusBar().currentMessage())
 
                 window.close()
@@ -282,14 +296,14 @@ class RestoreTests(unittest.TestCase):
             ))
             fake = FakeEngine(0)
             with patch("ui.main_window.VlcEngine", return_value=fake), \
-                    patch("ui.main_window.SessionStore", return_value=store):
+                    patch("ui.session_controller.SessionStore", return_value=store):
                 window = MainWindow()
                 window.show()
                 window.init_engine(background=False)
-                window._cancel_restore()
+                window.session.cancel()
                 ok = _wait_for(lambda: True, timeout=1.2)  # 让定时器全部跑完
                 self.assertTrue(ok)
-                self.assertEqual(window._playlist.size, 0)
+                self.assertEqual(window.playlist.size, 0)
                 self.assertEqual(fake.opened_paths, [], "不应自动打开上次的视频")
                 window.close()
 
@@ -304,7 +318,7 @@ class RestoreTests(unittest.TestCase):
             ))
             fake = FakeEngine(0)
             with patch("ui.main_window.VlcEngine", return_value=fake), \
-                    patch("ui.main_window.SessionStore", return_value=store):
+                    patch("ui.session_controller.SessionStore", return_value=store):
                 window = MainWindow()
                 window.show()
                 window.init_engine(background=False)
@@ -326,13 +340,13 @@ class RestoreTests(unittest.TestCase):
             ))
             fake = FakeEngine(0)
             with patch("ui.main_window.VlcEngine", return_value=fake), \
-                    patch("ui.main_window.SessionStore", return_value=store):
+                    patch("ui.session_controller.SessionStore", return_value=store):
                 window = MainWindow()
                 window.show()
                 window.init_engine(background=False)
                 ok = _wait_for(
-                    lambda: bool(window._restore_label)
-                    and window._pending_seek_ms is None,
+                    lambda: bool(window.session.restore_label)
+                    and window.session.pending_seek_ms is None,
                     timeout=6.0,
                 )
                 self.assertTrue(ok, "恢复流程未走完")
@@ -353,17 +367,17 @@ class RestoreTests(unittest.TestCase):
             ))
             fake = FakeEngine(0)
             with patch("ui.main_window.VlcEngine", return_value=fake), \
-                    patch("ui.main_window.SessionStore", return_value=store):
+                    patch("ui.session_controller.SessionStore", return_value=store):
                 window = MainWindow()
                 window.show()
                 window.init_engine(background=False)
                 ok = _wait_for(
                     lambda: bool(fake.seek_calls)
-                    and window._pending_seek_ms is None,
+                    and window.session.pending_seek_ms is None,
                     timeout=6.0,
                 )
                 self.assertTrue(ok)
-                self.assertEqual(window._playlist.size, 0)
+                self.assertEqual(window.playlist.size, 0)
                 self.assertEqual(fake.seek_calls[-1], 30000)
                 self.assertEqual(fake.pause_calls, 1)
                 window.close()

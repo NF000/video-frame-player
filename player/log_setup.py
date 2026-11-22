@@ -107,8 +107,8 @@ def log_startup_banner() -> None:
     except (OSError, ValueError) as exc:
         log.warning("解析数据根失败: %s", exc)
     log.info(
-        "VFP_DATA_DIR=%s | VLC_LIB_DIR=%s | QT_QPA_PLATFORM=%s",
+        "VFP_DATA_DIR=%s | VFP_MPV_LIB_DIR=%s | QT_QPA_PLATFORM=%s",
         os.environ.get("VFP_DATA_DIR", "(未设置)"),
-        os.environ.get("VLC_LIB_DIR", "(未设置)"),
+        os.environ.get("VFP_MPV_LIB_DIR", "(未设置)"),
         os.environ.get("QT_QPA_PLATFORM", "(未设置)"),
     )

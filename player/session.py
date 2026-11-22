@@ -45,7 +45,7 @@ SESSION_FILENAME = "session.json"
 DATA_DIR_ENV = "VFP_DATA_DIR"
 
 # 源码态：工程根（player/session.py 的上两级）；冻结态：exe 所在分发文件夹。
-# 与 player/vlc_runtime.py 的源码态/冻结态判断、script2video 的 D5 约定一致。
+# 与 player/mpv_runtime.py 的源码态/冻结态判断、D5 约定一致。
 FROZEN = bool(getattr(sys, "frozen", False))
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 EXE_DIR = Path(sys.executable).resolve().parent if FROZEN else SOURCE_ROOT
@@ -290,6 +290,14 @@ class SessionStore:
             self.path.unlink(missing_ok=True)
         except OSError as exc:
             logger.warning("清除观看记录失败: %s", exc)
+
+    def close(self) -> None:
+        """停止后台 writer 线程；窗口销毁或测试清理时调用。
+
+        writer 是 daemon 线程，进程退出时会被强杀，但显式停掉可以避免
+        同一进程内反复创建 store 时线程无限累积。
+        """
+        self._queue.put(None)
 
     def _write(self, seq: int, state: SessionState) -> None:
         with self._write_lock:

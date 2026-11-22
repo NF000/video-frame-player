@@ -1,7 +1,7 @@
-"""真实 VLC 端到端验证：save 进程写观看记录，restore 进程重启后恢复断点。
+"""真实 libmpv 端到端验证：save 进程写观看记录，restore 进程重启后恢复断点。
 
 这是**手工 e2e 脚本**，文件名不以 ``test_`` 开头，不会被
-``python -m unittest discover -s tests`` 收集（它需要真实 VLC 与音频设备）。
+``python -m unittest discover -s tests`` 收集（它需要真实 libmpv 与音频设备）。
 
 用法（两个独立进程，模拟「今天关掉、明天打开」）::
 
@@ -11,7 +11,7 @@
 
 可用 ``VFP_DATA_DIR`` 指定两轮共享的数据根；默认 ``<工程根>/.tmp/e2e/data``。
 脚本会隔离 ``APPDATA``，绝不碰用户真实的旧存档；测试用的 WAV 由代码即时
-生成（不入库二进制），VLC 能解码且时间轴正常，用来验证断点而不依赖影片。
+生成（不入库二进制），libmpv 能解码且时间轴正常，用来验证断点而不依赖影片。
 """
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ import player.engine as _engine_mod  # noqa: E402
 from player.session import default_session_path  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
 
-# 测试媒体是 WAV（VLC 能解码、时间轴正常），临时放行后缀校验
+# 测试媒体是 WAV（libmpv 能解码、时间轴正常），临时放行后缀校验
 _engine_mod.SUPPORTED_SUFFIXES = _engine_mod.SUPPORTED_SUFFIXES | {".wav"}
 # offscreen 下模态框会进入嵌套事件循环卡死脚本，全部降级为 no-op
 for _name in ("critical", "warning", "information"):
@@ -87,10 +87,10 @@ def make_window(app: QApplication) -> MainWindow:
     window = MainWindow()
     window.show()
     app.processEvents()
-    # e2e 脚本用假不了的真实 VLC：保持同步初始化，便于顺序断言保存/恢复。
-    # GUI 入口（main.py）走 background=True，绝不阻塞主线程。
-    window.init_engine(background=False)
-    assert window._engine is not None, "VLC 引擎初始化失败"
+    # GUI 入口与 e2e 都走同步初始化（libmpv 构造只需几十毫秒），
+    # 便于 e2e 顺序断言保存 / 恢复。
+    window.init_engine()
+    assert window._engine is not None, "libmpv 引擎初始化失败"
     return window
 
 
@@ -112,7 +112,7 @@ def save() -> int:
         f"time={engine.get_time_ms()} playing={engine.is_playing()}",
         flush=True,
     )
-    assert length > 10000, "VLC 未解析出时长，端到端前提不成立"
+    assert length > 10000, "libmpv 未解析出时长，端到端前提不成立"
     engine.set_time_ms(8000)
     pump(app, 800)
     engine.pause()
@@ -141,14 +141,15 @@ def restore() -> int:
     pump(app, 5000)
     engine = window._engine
     pos = engine.get_time_ms()
+    pending = window.session.pending_seek_ms
     print(
         f"[restore] time={pos} length={engine.get_length_ms()} "
-        f"pending_seek={window._pending_seek_ms} "
-        f"playlist={window._playlist.size} paused={engine.is_paused()}",
+        f"pending_seek={pending} "
+        f"playlist={window.playlist.size} paused={engine.is_paused()}",
         flush=True,
     )
     print("[restore] 状态栏 =", window.statusBar().currentMessage(), flush=True)
-    ok = 6500 <= pos <= 9500 and window._pending_seek_ms is None
+    ok = 6500 <= pos <= 9500 and pending is None
     print("[restore] RESUME_OK =", ok, flush=True)
     window.close()
     return 0 if ok else 1

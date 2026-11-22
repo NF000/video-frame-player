@@ -1,46 +1,42 @@
-"""主窗口：简洁控件布局、快捷键、拖拽打开、播放列表、全屏、定时刷新。
+"""主窗口：控件布局、快捷键、拖拽打开、引擎接线、定时刷新。
+
+职责边界（0.4.0 起重构）
+------------------------
+本文件只做「窗口该做的事」：布局、键鼠与拖拽输入、引擎后台引导与信号接线、
+进度/帧号的刷新。两块重逻辑已经搬走：
+
+* ``ui/playlist_controller.py`` —— 播放列表、切集、播完自动续播的状态机；
+* ``ui/session_controller.py`` —— 观看记录的节流写盘、断点恢复与两阶段 seek。
+
+之所以这么拆：这两块各自维护一组必须成对出现的状态（``expect_end`` /
+``advancing``、``pending_seek_ms`` / ``seek_submitted``），和时序强相关，
+埋在一个千行窗口类里最容易被后续改动改坏，也最难单测。
 
 交互约定：
-    空格 / 点击画面   播放 / 暂停
+    空格 / 点击画面   播放 / 暂停（播完后 = 从头重播）
     方向右键        暂停态：单帧前进；播放态：快进 5 秒
     方向左键        暂停态：单帧后退；播放态：快退 5 秒
-    F               切换全屏 / 退出全屏
-    Esc             退出全屏
-「播放态不触发帧步进」是原始需求的硬约束，所以播放态的方向键改为
-**时间跳转**（不调用 next_frame），暂停态仍保持严格的单帧步进。
+    时间码输入框    输入 00:05:12.480 回车，精确定位（绕过进度条量化）
+    F / Esc         全屏 / 退出全屏
 
-拖入 mp4 / mkv / avi 或整个文件夹即可打开；文件夹会**递归扫描所有层级的
-子文件夹**，按「目录层级 + 文件名」自然排序，自动从第一个开始播，
-播完自动切下一个。
-
-所有可交互控件设为 NoFocus，避免方向键被 QSlider / QComboBox 吞掉，
-保证窗口级快捷键稳定触发。
-
-观看记录 / 断点续播（保持流畅度）
---------------------------------
-* 播放状态每 5 秒节流投递给后台写线程，主线程不做磁盘 I/O；退出时再同步
-  原子落盘一次。
-* 启动恢复延后到「窗口已显示 + 引擎已就绪」之后；文件夹遍历放后台线程，
-  结果通过 Qt 信号回主线程，首帧不读盘、不扫目录。
-* seek 只在引擎 on_opened 回调之后做，并等 VLC 真正进入可 seek 状态、
-  确认跳转已落地（有限次重试），不新增任何同步阻塞的 libvlc 调用。
-* 用户一旦主动打开内容，就放弃尚未完成的启动恢复，不覆盖用户操作。
+所有可交互控件设为 NoFocus，避免方向键被 QSlider / QComboBox 吞掉；
+唯一例外是时间码输入框（需要键盘），它获得焦点时快捷键会让路。
 """
 from __future__ import annotations
 
 import logging
-import os
-import threading
 import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QMainWindow,
     QMessageBox,
@@ -51,45 +47,31 @@ from PySide6.QtWidgets import (
 )
 
 from player import app_meta
-from player.engine import EngineError, SUPPORTED_SUFFIXES, VlcEngine
+from player.engine import EngineError, SUPPORTED_SUFFIXES
+from player.engine_selector import select_engine as VlcEngine
 from player.frames import FrameGrid
-from player.playlist import Playlist, PlaylistError, natural_key, scan_folder
-from player.session import SessionState, SessionStore
-from .session_flow import (
-    MAX_SEEK_RETRIES, RESTORE_DELAY_MS, RESTORE_TAIL_MS, SAVE_INTERVAL_MS,
-    SAVE_POSITION_EPSILON_MS, SEEK_RETRY_MS, SEEK_TOLERANCE_MS,
-    ResumeFlow, SavePolicy,
-)
+from player.playlist import PlaylistError, scan_folder
+
+from .playlist_controller import PlaylistController
+from .session_controller import SessionController
+from .session_flow import RESTORE_DELAY_MS, SAVE_INTERVAL_MS
+from .theme import apply as apply_theme
+from .timecode import format_clock, format_timecode, parse_timecode
 from .video_widget import VideoWidget
 
 logger = logging.getLogger(__name__)
 
 RATE_ITEMS = (("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0), ("3x", 3.0))
-PROGRESS_MAX = 1000   # 用千分比做进度条范围，避免依赖总时长整数上限
+PROGRESS_MAX = 1000   # 时长未知时的兜底刻度（毫秒刻度要等 length 出来才能用）
 SEEK_STEP_MS = 5000   # 播放态方向键一次跳转 5 秒
 PLAYLIST_WIDTH = 260  # 左侧播放列表固定宽度（需容纳子文件夹层级路径）
 TICK_INTERVAL_MS = 200  # 状态刷新周期
 UI_STALL_WARN_MS = 2000  # 两次 UI 刷新间隔超过它就在日志里留下卡顿证据
-BOOT_PROGRESS_MS = 2000  # VLC 后台初始化期间，每隔多久写一条等待日志
-
-# 观看记录的节流 / 恢复常量与纯状态机都在 ui/session_flow.py。
-# 上面 import 进来，使 ui.main_window.<NAME> 仍可访问（测试与调试用），
-# 主窗口自身不再维护任何恢复阶段的状态变量。
 
 HINT = (
-    "拖入视频或父文件夹（含所有子文件夹）  |  空格 / 点击画面 播放暂停  |  "
-    "→/← 播放态 ±5s、暂停态单帧  |  F 全屏"
+    "拖入视频或文件夹  ·  空格 / 点击画面 播放暂停  ·  "
+    "←→ 播放 ±5s / 暂停单帧  ·  时间码回车定位  ·  F 全屏"
 )
-
-
-def format_time(ms: int) -> str:
-    """毫秒 -> MM:SS 或 HH:MM:SS。"""
-    seconds = max(0, int(ms)) // 1000
-    hours, rest = divmod(seconds, 3600)
-    minutes, secs = divmod(rest, 60)
-    if hours:
-        return f"{hours:d}:{minutes:02d}:{secs:02d}"
-    return f"{minutes:02d}:{secs:02d}"
 
 
 def nearest_rate_index(rate: float) -> int:
@@ -98,40 +80,24 @@ def nearest_rate_index(rate: float) -> int:
 
 
 class _EndBridge(QObject):
-    """把 VLC 线程 / 引擎后台线程的事件转成 Qt 主线程信号。
+    """把引擎后台线程的事件转成 Qt 主线程信号。
 
-    libvlc 回调不可重入，不能在其中操作 UI 或调用 libvlc；
-    Signal.emit() 从非 GUI 线程发出时，Qt 会以 queued connection
-    把槽函数排到 MainWindow 所在的主线程执行。引擎的打开完成 / 失败
-    通知也走这里，保证 UI 永远在主线程更新。
+    引擎回调不可重入，不能在其中操作 UI；Signal.emit() 从非 GUI 线程
+    发出时，Qt 会以 queued connection 把槽函数排到主线程执行。
     """
 
-    reached = Signal()       # 播放自然结束（VLC 线程 -> 主线程）
+    reached = Signal()       # 播放自然结束（引擎线程 -> 主线程）
     opened = Signal()        # 后台打开媒体完成（后台线程 -> 主线程）
     failed = Signal(str)     # 后台任务失败（后台线程 -> 主线程）
-
-
-class _ScanBridge(QObject):
-    """后台恢复扫描完成后，把 (token, state, items) 送回主线程。"""
-
-    finished = Signal(object)
-
-
-class _BootBridge(QObject):
-    """把后台线程里构造好的 VLC 引擎（或失败原因）送回 GUI 主线程。
-
-    libvlc_new() 冷启动要加载 plugins/ 下 360 个 DLL，实测隔天首次启动
-    耗时 78 秒。以前它在 GUI 主线程里同步执行，窗口必然「未响应」。
-    现在构造放后台线程，结果通过 queued signal 回主线程接线。
-    """
-
-    ready = Signal(object)     # VlcEngine
-    failed = Signal(str)       # 可读的错误文本
 
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
+        # 主题在 app 级设置一次；重复构造窗口（测试）时样式表相同，无副作用。
+        app = QApplication.instance()
+        if app is not None:
+            apply_theme(app)
         self.setWindowTitle(app_meta.window_title())
         self.resize(1100, 680)
         self.setMinimumSize(760, 460)
@@ -143,33 +109,24 @@ class MainWindow(QMainWindow):
         self._last_volume = 80
         self._muted = False
         self._current_path: Path | None = None
-
-        self._playlist = Playlist()
-        self._expect_end = False   # True 表示当前视频允许「播完自动续播」
-        self._advancing = True     # 防止 Ended 状态被连续 tick 重复消费
+        self._error_path_reported: Path | None = None
         self._end_bridge: _EndBridge | None = None
-        self._highlighted_row = -1  # 当前加粗的列表行，用于切换时局部刷新
         self._last_tick_at = 0.0    # 心跳：UI 主线程被阻塞时留日志证据
 
-        # ---- VLC 后台引导状态 ----
+        # ---- 引擎状态 ----
         self._engine_boot_started = False
         self._engine_boot_done = False
         self._closing = False
-        self._boot_bridge: _BootBridge | None = None
-        self._boot_timer: QTimer | None = None
-        self._boot_started_at = 0.0
-
-        # ---- 观看记录状态 ----
-        self._session = SessionStore()
-        self._save_policy = SavePolicy()   # 写盘节流（纯逻辑，见 session_flow）
-        self._flow = ResumeFlow()          # 恢复状态机（纯逻辑，见 session_flow）
-        self._session_folder = ""        # 仅文件夹模式记录，单文件/多文件拖拽为空
-        self._last_position_ms = 0       # 由 _tick 缓存，退出时不额外查询 libvlc
-        self._last_duration_ms = 0
-        self._scan_bridge: _ScanBridge | None = None
+        self._restore_timer: QTimer | None = None
 
         self._build_ui()
         self._bind_shortcuts()
+
+        # 两块重逻辑的控制器；下面的宿主方法（engine/grid/open_path/...）
+        # 就是它们与窗口之间的唯一接口。存档对象由 SessionController 自己
+        # 构造（测试 patch ui.session_controller.SessionStore 即可注入）。
+        self.playlist = PlaylistController(self._list, self)
+        self.session = SessionController(self)
 
         self._timer = QTimer(self)
         self._timer.setInterval(TICK_INTERVAL_MS)
@@ -181,35 +138,64 @@ class MainWindow(QMainWindow):
         self._save_timer.timeout.connect(self._save_tick)
         self._save_timer.start()
 
-    # 兼容属性：内部状态已迁到 SavePolicy / ResumeFlow，仍保留原来的名字，
-    # 让回归测试与临时调试脚本不必跟着改，也避免窗口里散落重复状态。
+    # ---------------- 宿主接口（供 playlist / session 控制器调用） ----------------
     @property
-    def _pending_seek_ms(self) -> int | None:
-        return self._flow.pending_seek_ms
-
-    @_pending_seek_ms.setter
-    def _pending_seek_ms(self, value: int | None) -> None:
-        self._flow.pending_seek_ms = value
+    def engine(self) -> VlcEngine | None:
+        return self._engine
 
     @property
-    def _restore_label(self) -> str:
-        return self._flow.label
-
-    @_restore_label.setter
-    def _restore_label(self, value: str) -> None:
-        self._flow.label = value
+    def grid(self) -> FrameGrid | None:
+        return self._grid
 
     @property
-    def _save_dirty(self) -> bool:
-        return self._save_policy.dirty
+    def current_path(self) -> Path | None:
+        return self._current_path
 
-    @_save_dirty.setter
-    def _save_dirty(self, value: bool) -> None:
-        self._save_policy.dirty = bool(value)
+    @property
+    def closing(self) -> bool:
+        """窗口是否已进入关闭流程；控制器据此放弃还挂在定时器上的活。"""
+        return self._closing
+
+    @current_path.setter
+    def current_path(self, value: Path | None) -> None:
+        self._current_path = value
+
+    def rate_value(self) -> float:
+        return RATE_ITEMS[self._rate_box.currentIndex()][1]
+
+    def volume_value(self) -> int:
+        return self._last_volume
+
+    def muted_value(self) -> bool:
+        return self._muted
+
+    def open_path(self, path: str, reset_rate: bool = True) -> None:
+        self.open_file(path, reset_rate=reset_rate)
+
+    def notify(self, text: str, ms: int = 0) -> None:
+        self.statusBar().showMessage(text, ms)
+
+    def set_window_title(self, media: str = "") -> None:
+        self.setWindowTitle(app_meta.window_title(media=media))
+
+    def apply_preferences(self, state) -> None:
+        """恢复倍速 / 音量 / 静音；控件信号会同步给引擎，open() 也会带上。"""
+        self._rate_box.setCurrentIndex(nearest_rate_index(state.rate))
+        self._volume.setValue(state.volume)
+        self._mute_btn.setChecked(state.muted)
+
+    def refresh_frame_info(self) -> None:
+        if self._grid is None:
+            return
+        flag = " (估)" if self._grid.is_assumed_fps else ""
+        self._frame_label.setText(
+            f"帧 {self._grid.index}  |  {self._grid.fps:.3f} fps{flag}"
+        )
 
     # ---------------- 界面 ----------------
     def _build_ui(self) -> None:
         central = QWidget(self)
+        central.setObjectName("central")
         self.setCentralWidget(central)
         outer = QHBoxLayout(central)
         outer.setContentsMargins(8, 8, 8, 8)
@@ -220,7 +206,10 @@ class MainWindow(QMainWindow):
         list_col = QVBoxLayout(self._list_panel)
         list_col.setContentsMargins(0, 0, 0, 0)
         list_col.setSpacing(4)
-        list_col.addWidget(QLabel("播放列表（含子文件夹 · 按路径顺序）"))
+        list_header = QLabel("播放列表", self._list_panel)
+        list_header.setToolTip("含子文件夹，按路径顺序排列")
+        list_header.setProperty("label", True)
+        list_col.addWidget(list_header)
         self._list = QListWidget(self._list_panel)
         self._list.setFixedWidth(PLAYLIST_WIDTH)
         self._list.setUniformItemSizes(True)  # 大列表避免逐项计算 sizeHint
@@ -230,9 +219,9 @@ class MainWindow(QMainWindow):
 
         nav = QHBoxLayout()
         self._prev_btn = QPushButton("上一个")
-        self._prev_btn.clicked.connect(self._play_previous)
+        self._prev_btn.clicked.connect(self._on_play_previous)
         self._next_btn = QPushButton("下一个")
-        self._next_btn.clicked.connect(self._play_next)
+        self._next_btn.clicked.connect(self._on_play_next)
         for button in (self._prev_btn, self._next_btn):
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             nav.addWidget(button)
@@ -241,33 +230,49 @@ class MainWindow(QMainWindow):
 
         # 右列：画面 + 两行控制栏
         right = QVBoxLayout()
-        right.setSpacing(6)
+        right.setSpacing(8)
         self._video = VideoWidget(central)
         # 点击画面切换播放/暂停（与空格键共用一个入口，busy 时自动忽略）
         self._video.clicked.connect(self._on_toggle_play)
         right.addWidget(self._video, 1)  # stretch=1：窗口缩放时画面自适应
 
-        # 第一行：进度条 + 时间
+        # 第一行：进度条 + 时间 + 时间码输入
         line1 = QHBoxLayout()
         self._progress = QSlider(Qt.Orientation.Horizontal)
         self._progress.setRange(0, PROGRESS_MAX)
         self._progress.setValue(0)
         self._progress.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # 进度条按毫秒刻度走（拿到时长后再改 range）；拖动时只预览，松手才 seek
         self._progress.sliderPressed.connect(self._on_slider_pressed)
         self._progress.sliderReleased.connect(self._on_slider_released)
         self._progress.valueChanged.connect(self._on_slider_value_changed)
         self._time_label = QLabel("00:00 / 00:00")
-        self._time_label.setMinimumWidth(130)
+        self._time_label.setMinimumWidth(128)   # 4px 网格
         self._time_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._time_label.setProperty("readout", True)
         line1.addWidget(self._progress, 1)
         line1.addWidget(self._time_label)
+
+        # 时间码输入：进度条再精确也有量化，逐帧工具需要一个「钉到毫秒」的入口
+        self._time_edit = QLineEdit()
+        self._time_edit.setFixedWidth(152)
+        # ClickFocus：只有用户真的点进来才拿焦点。否则窗口一打开焦点就在
+        # 这里，空格 / 左右键会被输入框吞掉，快捷键像失灵了一样。
+        self._time_edit.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self._time_edit.setPlaceholderText("00:05:12.480")
+        self._time_edit.setToolTip(
+            "输入时间码后回车跳转：00:05:12.480 / 5:12.480 / 12.48 / 480ms"
+        )
+        self._time_edit.returnPressed.connect(self._on_timecode_committed)
+        line1.addWidget(self._time_edit)
         right.addLayout(line1)
 
         # 第二行：播放控制 + 帧号 + 倍速 + 音量
         line2 = QHBoxLayout()
-        self._open_btn = QPushButton("打开视频…")
+        self._open_btn = QPushButton("打开视频")
+        self._open_btn.setObjectName("primaryButton")
         self._open_btn.clicked.connect(self._on_open_clicked)
-        self._folder_btn = QPushButton("打开文件夹…")
+        self._folder_btn = QPushButton("打开文件夹")
         self._folder_btn.clicked.connect(self._on_open_folder_clicked)
         self._play_btn = QPushButton("播放 / 暂停")
         self._play_btn.clicked.connect(self._on_toggle_play)
@@ -281,10 +286,13 @@ class MainWindow(QMainWindow):
 
         self._frame_label = QLabel("帧 0  |  -- fps")
         self._frame_label.setMinimumWidth(160)
+        self._frame_label.setProperty("readout", True)
         line2.addWidget(self._frame_label)
         line2.addStretch(1)
 
-        line2.addWidget(QLabel("倍速"))
+        rate_label = QLabel("倍速")
+        rate_label.setProperty("label", True)
+        line2.addWidget(rate_label)
         self._rate_box = QComboBox()
         for text, _rate in RATE_ITEMS:
             self._rate_box.addItem(text)
@@ -294,11 +302,13 @@ class MainWindow(QMainWindow):
         line2.addWidget(self._rate_box)
 
         line2.addSpacing(12)
-        line2.addWidget(QLabel("音量"))
+        vol_label = QLabel("音量")
+        vol_label.setProperty("label", True)
+        line2.addWidget(vol_label)
         self._volume = QSlider(Qt.Orientation.Horizontal)
         self._volume.setRange(0, 100)
         self._volume.setValue(self._last_volume)
-        self._volume.setFixedWidth(110)
+        self._volume.setFixedWidth(112)
         self._volume.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._volume.valueChanged.connect(self._on_volume_changed)
         line2.addWidget(self._volume)
@@ -320,98 +330,50 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Space"), self, self._on_toggle_play)
         QShortcut(QKeySequence("Escape"), self, self._exit_fullscreen)
 
+    def _typing_in_timecode(self) -> bool:
+        """时间码输入框有焦点时，键盘快捷键必须让路（否则左右键会变成 seek）。"""
+        focus = QApplication.focusWidget()
+        if isinstance(focus, QLineEdit):
+            return True
+        # offscreen / 窗口未激活时 focusWidget() 可能是 None，
+        # 再问一次控件自己，保证「正在编辑」这件事不会漏判
+        return self._time_edit.hasFocus()
+
     # ---------------- 引擎 ----------------
     def init_engine(self, *, background: bool = True) -> None:
         """在窗口 show() 之后调用：此时视频 widget 的原生句柄才有效。
 
-        ``background=True``（GUI 入口默认）把 ``VlcEngine`` 的构造放到后台
-        线程：``libvlc_new()`` 冷启动要加载 plugins/ 下 360 个 DLL，实测
-        隔天首次启动 78 秒；放在 GUI 主线程会直接把窗口变成「未响应」。
-        构造结果通过 ``_BootBridge`` 的 queued signal 回主线程接线，等待
-        期间主线程照常跑事件循环，并可写进度日志。
-
-        ``background=False`` 只给单元测试 / e2e 脚本用：假引擎构造是瞬时
-        的，同步执行便于断言。
+        迁移到 libmpv 后引擎构造只需几十毫秒（VLC 时代冷启动要扫 360 个
+        插件 DLL，隔天首次可达 78 秒），后台引导线程与等待看门狗整块删掉。
+        ``background`` 参数保留只为兼容既有 e2e 脚本，不再改变行为。
         """
         if self._engine_boot_started:
             return
         self._engine_boot_started = True
-        self._boot_started_at = time.monotonic()
         win_id = int(self._video.win_id())   # winId() 必须在 GUI 线程取
-
-        if not background:
-            try:
-                engine = VlcEngine(win_id)
-            except Exception as exc:
-                self._fail_engine_init(str(exc))
-            else:
-                self._finish_engine_init(engine)
-            return
-
-        self._boot_bridge = _BootBridge()
-        self._boot_bridge.ready.connect(self._finish_engine_init)
-        self._boot_bridge.failed.connect(self._fail_engine_init)
-        self.statusBar().showMessage(
-            "正在初始化播放器（首次启动加载插件可能需要几十秒）…"
-        )
-        self._start_boot_watchdog()
-        logger.info("VLC 引擎已在后台线程开始初始化，GUI 主线程保持响应")
-        threading.Thread(
-            target=self._boot_engine,
-            args=(win_id, self._boot_bridge),
-            name="vlc-engine-boot",
-            daemon=True,
-        ).start()
-
-    def _boot_engine(self, win_id: int, bridge: _BootBridge) -> None:
-        """后台线程：只构造引擎，绝不触碰任何 QWidget。"""
         try:
             engine = VlcEngine(win_id)
         except Exception as exc:
-            logger.exception("VLC 引擎后台初始化失败")
-            bridge.failed.emit(str(exc))
+            self._fail_engine_init(str(exc))
         else:
-            bridge.ready.emit(engine)
-
-    def _start_boot_watchdog(self) -> None:
-        """初始化期间定时写进度：即使卡住也留下时间线，而不是日志空白。"""
-        self._boot_timer = QTimer(self)
-        self._boot_timer.setInterval(BOOT_PROGRESS_MS)
-        self._boot_timer.timeout.connect(self._boot_progress)
-        self._boot_timer.start()
-
-    def _boot_progress(self) -> None:
-        if self._engine_boot_done:
-            self._stop_boot_watchdog()
-            return
-        logger.info(
-            "VLC 初始化进行中：已等待 %.1f s（后台加载插件，界面可响应）",
-            time.monotonic() - self._boot_started_at,
-        )
-
-    def _stop_boot_watchdog(self) -> None:
-        if self._boot_timer is not None:
-            self._boot_timer.stop()
-            self._boot_timer = None
+            self._finish_engine_init(engine)
 
     def _finish_engine_init(self, engine: VlcEngine) -> None:
-        """主线程槽：把后台构造好的引擎接进 UI。"""
+        """把构造好的引擎接进 UI（同步调用，引擎回调经信号回主线程）。"""
         self._engine_boot_done = True
-        self._stop_boot_watchdog()
         if self._closing:
-            # 用户在初始化没结束时关窗：后到的引擎不能再接进已销毁的 UI
-            logger.info("窗口已关闭，释放后到的 VLC 引擎")
+            logger.info("窗口已关闭，释放刚构造的引擎")
             try:
                 engine.release()
             except Exception as exc:
-                logger.debug("释放后到引擎失败: %s", exc)
+                logger.debug("释放引擎失败: %s", exc)
             return
         try:
             self._engine = engine
             self._grid = FrameGrid(self._engine)
             self._engine.set_volume(self._last_volume)
 
-            # 引擎后台线程与 VLC 回调线程的三种通知，统一转成 Qt 主线程信号
+            # 引擎后台线程的三种通知，统一转成 Qt 主线程信号
             self._end_bridge = _EndBridge()
             bridge = self._end_bridge
             bridge.reached.connect(self._on_media_end)
@@ -422,20 +384,22 @@ class MainWindow(QMainWindow):
                 on_error=bridge.failed.emit,
             )
 
-            def _on_vlc_end(_event) -> None:
-                # 只发信号，不碰 libvlc、不碰 UI（回调在 VLC 线程）
+            def _on_engine_end(_event) -> None:
+                # 只发信号，不碰引擎 API、不碰 UI（回调在引擎线程）
                 bridge.reached.emit()
 
-            # 双保险：libvlc 结束事件 + 定时轮询，都汇到 _try_auto_advance()
-            self._engine.set_end_reached_callback(_on_vlc_end)
-            logger.info(
-                "VLC 运行时就绪: %s（后台初始化耗时 %.2f s）",
-                self._engine.lib_dir, time.monotonic() - self._boot_started_at,
-            )
+            # 引擎结束事件 + 定时轮询双保险，都汇到 try_auto_advance()
+            self._engine.set_end_reached_callback(_on_engine_end)
+            logger.info("播放引擎就绪: %s/lib_dir=%s", type(engine).__name__,
+                        getattr(engine, "lib_dir", "n/a"))
             self.statusBar().showMessage(HINT)
 
-            # 恢复延后：首帧已经画出来、引擎就绪之后再读记录/扫目录
-            QTimer.singleShot(RESTORE_DELAY_MS, self._restore_session)
+            # 恢复延后：首帧已经画出来、引擎就绪之后再读记录/扫目录。
+            self._restore_timer = QTimer(self)
+            self._restore_timer.setSingleShot(True)
+            self._restore_timer.setInterval(RESTORE_DELAY_MS)
+            self._restore_timer.timeout.connect(self._restore_session)
+            self._restore_timer.start()
         except Exception as exc:
             self._engine = None
             self._grid = None
@@ -444,14 +408,13 @@ class MainWindow(QMainWindow):
 
     def _fail_engine_init(self, message: str) -> None:
         self._engine_boot_done = True
-        self._stop_boot_watchdog()
         self._engine = None
         self._grid = None
-        logger.error("VLC 运行时错误: %s", message)
+        logger.error("播放引擎初始化失败: %s", message)
         if self._closing:
             return
-        QMessageBox.critical(self, "VLC 运行时错误", message)
-        self.statusBar().showMessage("VLC 不可用，请检查 vendor/vlc/ 目录")
+        QMessageBox.critical(self, "播放器运行时错误", message)
+        self.statusBar().showMessage("播放引擎不可用，请检查 vendor/mpv/ 目录")
 
     # ---------------- 打开单个视频 ----------------
     def _on_open_clicked(self) -> None:
@@ -461,9 +424,8 @@ class MainWindow(QMainWindow):
         if not path:
             return
         self._cancel_restore()
-        self._playlist.clear()       # 打开独立文件，清掉旧列表
-        self._session_folder = ""
-        self._refresh_playlist_ui()
+        self.playlist.clear()       # 打开独立文件，清掉旧列表
+        self.session.set_folder("")
         self.open_file(path)
 
     def open_file(self, path: str, reset_rate: bool = True) -> None:
@@ -473,34 +435,28 @@ class MainWindow(QMainWindow):
         真正依赖新媒体的 fps 校准放到 _on_engine_opened() 里做。
         """
         if self._engine is None or self._grid is None:
-            if self._engine_boot_started and not self._engine_boot_done:
-                QMessageBox.information(
-                    self, "正在初始化", "播放器仍在加载 VLC 插件，请稍候再打开视频。"
-                )
-            else:
-                QMessageBox.critical(
-                    self, "无法打开", "VLC 运行时未就绪，请检查 vendor/vlc/ 目录。"
-                )
+            QMessageBox.critical(
+                self, "无法打开", "播放引擎未就绪，请检查 vendor/mpv/ 目录。"
+            )
             return
-        if not self._flow.restoring:
+        if not self.session.flow.restoring:
             # 用户主动打开内容：放弃尚未完成的启动恢复
             self._cancel_restore()
         try:
             if reset_rate:
                 self._rate_box.setCurrentIndex(1)
             rate = RATE_ITEMS[self._rate_box.currentIndex()][1]
-            # 只提交任务：libvlc 结束上一路播放需约 5 秒，绝不能在主线程等
+            # 只提交任务：打开媒体是 heavy 任务，绝不能在主线程等
             self._engine.open(
                 path, rate=rate, volume=self._last_volume, muted=self._muted
             )
             self._current_path = Path(path)
-            self._last_position_ms = 0
-            self._last_duration_ms = 0
-            self._save_dirty = True
+            self._error_path_reported = None
+            self.session.reset_position()
+            self.session.mark_dirty()
+            self.playlist.mark_opening()
             self._progress.setValue(0)
-            self._expect_end = True
-            self._advancing = True
-            self.setWindowTitle(app_meta.window_title(media=Path(path).name))
+            self.set_window_title(media=Path(path).name)
             self.statusBar().showMessage(f"正在加载 {Path(path).name} …  |  {HINT}")
         except EngineError as exc:
             logger.error("打开视频失败: %s", exc)
@@ -523,8 +479,6 @@ class MainWindow(QMainWindow):
 
         排序规则：先按子文件夹路径自然排序分组，组内再按文件名自然排序，
         因此 ``season1/ep2`` 会排在 ``season1/ep10`` 前，``season2`` 整组排最后。
-        隐藏目录 / 系统回收站 / 常见缓存目录会自动跳过；个别子目录无权限
-        时只跳过该分支，不影响其余结果。
         """
         errors: list[str] = []
         try:
@@ -540,11 +494,9 @@ class MainWindow(QMainWindow):
             )
             return
 
-        self._playlist.load(items, start, root=folder)
-        self._session_folder = folder if recursive else ""
-        self._save_dirty = True
-        self._refresh_playlist_ui()
-        self._play_at(self._playlist.index)
+        self.session.set_folder(folder if recursive else "")
+        self.session.mark_dirty()
+        self.playlist.load(items, start, root=folder)
 
         dir_count = len({p.parent for p in items})
         scope = "递归" if recursive else "当前层"
@@ -562,104 +514,23 @@ class MainWindow(QMainWindow):
         """
         if not files:
             return
-        root: Path | None = None
-        try:
-            common = Path(os.path.commonpath([str(p) for p in files]))
-            root = common if common.is_dir() else common.parent
-        except (ValueError, OSError):
-            root = None  # 跨盘符等情况，退化为按文件名排序
-        ordered = sorted(files, key=lambda p: natural_key(p, root))
-        self._playlist.load(ordered, start, root=root)
-        self._session_folder = ""   # 一组散文件不记录文件夹，避免恢复时拉进整棵树
-        self._save_dirty = True
-        self._refresh_playlist_ui()
-        self._play_at(self._playlist.index)
+        self.session.set_folder("")   # 一组散文件不记录文件夹，避免恢复时拉进整棵树
+        self.session.mark_dirty()
+        self.playlist.load_files(files, start)
 
-    def _play_at(self, index: int) -> None:
-        """播放列表中指定序号，并同步列表高亮与窗口标题。"""
-        path = self._playlist.set_index(index)
-        if path is None:
-            return
-        self._expect_end = True
-        self._advancing = True   # 等 state 离开 Ended 后才允许下一次自动续播
-        self.open_file(str(path), reset_rate=False)
-        self._highlight_playlist()   # 只更新高亮，避免大列表切换时整表重建
-        if self._playlist.size:
-            # 多层子文件夹下可能有重名文件，标题显示相对层级路径便于分辨
-            display = self._playlist.rel_name(path)
-            self.setWindowTitle(app_meta.window_title(
-                media=f"[{self._playlist.index + 1}/{self._playlist.size}] {display}"
-            ))
+    def _on_play_next(self) -> None:
+        self.playlist.play_next()
 
-    def _play_next(self, auto: bool = False) -> None:
-        """切下一个；auto=True 表示由「播完自动续播」触发。"""
-        if not self._playlist.has_next():
-            if auto:
-                self._expect_end = False
-                self.statusBar().showMessage("播放列表已播完", 4000)
-            return
-        self._playlist.next()
-        self._play_at(self._playlist.index)
-        if not auto:
-            self.statusBar().showMessage("下一个视频", 1500)
-
-    def _play_previous(self) -> None:
-        if not self._playlist.has_previous():
-            self.statusBar().showMessage("已经是第一个", 1500)
-            return
-        self._playlist.previous()
-        self._play_at(self._playlist.index)
-        self.statusBar().showMessage("上一个视频", 1500)
+    def _on_play_previous(self) -> None:
+        self.playlist.play_previous()
 
     def _on_playlist_double_clicked(self, item) -> None:
         self._cancel_restore()
-        self._play_at(self._list.row(item))
+        self.playlist.play_double_clicked(self._list.row(item))
 
-    def _refresh_playlist_ui(self) -> None:
-        """重建列表显示并高亮当前项（纯 UI，无 VLC 调用）。
-
-        列表项显示相对根文件夹的层级路径，tooltip 显示完整绝对路径，
-        避免不同子文件夹下的同名视频混淆。
-        """
-        items = self._playlist.items
-        # 批量插入 + 暂停绘制/信号：逐条 addItem 在数百项时会反复触发布局计算
-        self._list.setUpdatesEnabled(False)
-        blocked = self._list.blockSignals(True)
-        try:
-            self._list.clear()
-            self._list.addItems(
-                [f"{i + 1}. {self._playlist.rel_name(p)}"
-                 for i, p in enumerate(items)]
-            )
-            for i, path in enumerate(items):
-                item = self._list.item(i)
-                if item is not None:
-                    item.setToolTip(str(path))
-        finally:
-            self._list.blockSignals(blocked)
-            self._list.setUpdatesEnabled(True)
-        self._highlighted_row = -1
-        self._highlight_playlist()
-
-    def _highlight_playlist(self) -> None:
-        """只更新当前项高亮：递归目录里视频很多时，切集不必重建整张列表。"""
-        previous = self._highlighted_row
-        if 0 <= previous < self._list.count():
-            old_item = self._list.item(previous)
-            if old_item is not None:
-                old_font = old_item.font()
-                old_font.setBold(False)
-                old_item.setFont(old_font)
-
-        row = self._playlist.index
-        if 0 <= row < self._list.count():
-            self._list.setCurrentRow(row)
-            current = self._list.currentItem()
-            if current is not None:
-                font = current.font()
-                font.setBold(True)
-                current.setFont(font)
-        self._highlighted_row = row
+    def _cancel_restore(self) -> None:
+        """用户主动打开内容后，放弃尚未完成的启动恢复。"""
+        self.session.cancel()
 
     # ---------------- 拖拽 ----------------
     def _has_video_url(self, event) -> bool:
@@ -705,7 +576,6 @@ class MainWindow(QMainWindow):
 
         if len(videos) == 1:
             # 拖单个文件：只把同层目录的视频按序组成列表，避免误把整棵目录树拉进来。
-            # 要递归整个父文件夹，直接把文件夹拖进窗口或用「打开文件夹…」。
             target = videos[0]
             try:
                 items = scan_folder(target.parent, recursive=False)
@@ -718,10 +588,8 @@ class MainWindow(QMainWindow):
                 ),
                 0,
             )
-            self._playlist.load(items, start, root=target.parent)
-            self._session_folder = ""
-            self._refresh_playlist_ui()
-            self._play_at(start)
+            self.session.set_folder("")
+            self.playlist.load(items, start, root=target.parent)
             self.statusBar().showMessage(
                 f"已载入同目录 {len(items)} 个视频；"
                 "拖入父文件夹（或用「打开文件夹…」）可递归载入所有子文件夹",
@@ -733,12 +601,22 @@ class MainWindow(QMainWindow):
 
     # ---------------- 播放控制 ----------------
     def _on_toggle_play(self) -> None:
-        # 后台正在换片时忽略播放控制，避免与 worker 线程同时写 libvlc
+        if self._typing_in_timecode():
+            return   # 正在输入时间码，空格留给键盘
+        # 后台正在换片时忽略播放控制，避免与 worker 线程同时操作播放引擎
         if self._engine is None or self._engine.is_busy():
             return
         try:
+            if self._engine.is_end_reached():
+                # 播到头之后再按空格 / 点画面 = 从头重播当前视频，
+                # 以前这里是空操作（Ended 状态下 pause() 没有任何效果）。
+                self._engine.replay()
+                self.playlist.mark_replay()
+                self.session.mark_dirty()
+                self.statusBar().showMessage("从头重播", 1500)
+                return
             self._engine.toggle_pause()
-            self._save_dirty = True
+            self.session.mark_dirty()
         except EngineError as exc:
             self._warn(exc)
 
@@ -747,10 +625,9 @@ class MainWindow(QMainWindow):
             return
         try:
             self._engine.stop()
-            self._expect_end = False   # 手动停止不触发自动续播
-            self._advancing = True
-            self._last_position_ms = 0
-            self._save_dirty = True
+            self.playlist.mark_stopped()   # 手动停止不触发自动续播
+            self.session.reset_position()
+            self.session.mark_dirty()
             self._progress.setValue(0)
             self._time_label.setText("00:00 / 00:00")
             if self._grid is not None:
@@ -763,13 +640,13 @@ class MainWindow(QMainWindow):
             return
         try:
             self._engine.set_rate(RATE_ITEMS[index][1])
-            self._save_dirty = True
+            self.session.mark_dirty()
         except EngineError as exc:
             self._warn(exc)
 
     def _on_volume_changed(self, value: int) -> None:
         self._last_volume = value
-        self._save_dirty = True
+        self.session.mark_dirty()
         if self._engine is None:
             return
         try:
@@ -780,7 +657,7 @@ class MainWindow(QMainWindow):
     def _on_mute_toggled(self, checked: bool) -> None:
         self._muted = checked
         self._mute_btn.setText("取消静音" if checked else "静音")
-        self._save_dirty = True
+        self.session.mark_dirty()
         if self._engine is None:
             return
         try:
@@ -790,9 +667,13 @@ class MainWindow(QMainWindow):
 
     # ---------------- 方向键：播放态跳秒 / 暂停态步进 ----------------
     def _on_step_forward(self) -> None:
+        if self._typing_in_timecode():
+            return
         self._on_seek_or_step(1)
 
     def _on_step_backward(self) -> None:
+        if self._typing_in_timecode():
+            return
         self._on_seek_or_step(-1)
 
     def _on_seek_or_step(self, direction: int) -> None:
@@ -800,7 +681,7 @@ class MainWindow(QMainWindow):
 
         暂停态：调用 FrameGrid 做严格的单帧步进（原始需求）。
         播放态：按 SEEK_STEP_MS 做时间跳转，不调用 next_frame()，
-                符合「播放态不触发帧步进」的约束，同时解决快进问题。
+                符合「播放态不触发帧步进」的约束。
         """
         if self._grid is None or self._engine is None or self._engine.is_busy():
             return
@@ -811,8 +692,8 @@ class MainWindow(QMainWindow):
                     else self._grid.step_backward()
                 )
                 if ok:
-                    self._save_dirty = True
-                    self._refresh_frame_info()
+                    self.session.mark_dirty()
+                    self.refresh_frame_info()
                     self.statusBar().showMessage(
                         "单帧前进" if direction > 0 else "单帧后退", 1200
                     )
@@ -826,8 +707,8 @@ class MainWindow(QMainWindow):
 
             self._engine.seek_by(SEEK_STEP_MS * direction)
             self._grid.sync_from_time()   # 跳转后重建帧序号，避免暂停步进错位
-            self._save_dirty = True
-            self._refresh_frame_info()
+            self.session.mark_dirty()
+            self.refresh_frame_info()
             self.statusBar().showMessage(
                 f"{'快进' if direction > 0 else '快退'} "
                 f"{SEEK_STEP_MS // 1000} 秒", 1500
@@ -835,7 +716,17 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._warn(exc)
 
-    # ---------------- 进度条 ----------------
+    # ---------------- 进度条 / 时间码 ----------------
+    def _seek_target_ms(self) -> int:
+        """进度条当前值的毫秒含义；时长未知时按兜底刻度换算。"""
+        length = self._engine.get_length_ms() if self._engine is not None else 0
+        value = self._progress.value()
+        if length <= 0:
+            return 0
+        if self._progress.maximum() == length:
+            return int(value)
+        return int(value / PROGRESS_MAX * length)
+
     def _on_slider_pressed(self) -> None:
         self._dragging = True
 
@@ -845,12 +736,16 @@ class MainWindow(QMainWindow):
             return
         try:
             length = self._engine.get_length_ms()
-            if length > 0:
-                target = int(self._progress.value() / PROGRESS_MAX * length)
-                self._engine.set_time_ms(target)
-                self._save_dirty = True
-                if self._grid is not None:
-                    self._grid.sync_from_time()
+            if length <= 0:
+                return
+            target = max(0, min(self._seek_target_ms(), max(0, length - 1)))
+            self._engine.set_time_ms(target)
+            self.session.mark_dirty()
+            if self._grid is not None:
+                self._grid.sync_from_time()
+            self.statusBar().showMessage(
+                f"已跳转到 {format_timecode(target)}", 2000
+            )
         except Exception as exc:
             self._warn(exc)
 
@@ -860,10 +755,37 @@ class MainWindow(QMainWindow):
             return
         length = self._engine.get_length_ms()
         if length > 0:
-            preview = int(value / PROGRESS_MAX * length)
+            preview = max(0, min(self._seek_target_ms(), length))
             self._time_label.setText(
-                f"{format_time(preview)} / {format_time(length)}"
+                f"{format_clock(preview)} / {format_clock(length)}"
             )
+
+    def _on_timecode_committed(self) -> None:
+        """时间码回车：精确跳到毫秒，绕开进度条的刻度量化。"""
+        text = self._time_edit.text()
+        target = parse_timecode(text)
+        if target is None:
+            self.statusBar().showMessage(
+                "时间码格式：00:05:12.480 / 5:12.480 / 12.48 / 480ms", 4000
+            )
+            return
+        if self._engine is None or self._engine.is_busy():
+            self.statusBar().showMessage("播放器忙，稍后再跳转", 2000)
+            return
+        try:
+            length = self._engine.get_length_ms()
+            if length > 0:
+                target = max(0, min(target, length - 1))
+            self._engine.set_time_ms(target)
+            self.session.mark_dirty()
+            if self._grid is not None:
+                self._grid.sync_from_time()
+            self._time_edit.clear()
+            self.statusBar().showMessage(
+                f"已跳转到 {format_timecode(target)}", 2500
+            )
+        except Exception as exc:
+            self._warn(exc)
 
     # ---------------- 全屏 ----------------
     def _toggle_fullscreen(self) -> None:
@@ -879,202 +801,22 @@ class MainWindow(QMainWindow):
             self.showNormal()
             self._list_panel.setVisible(True)
 
-    # ---------------- 观看记录：保存 ----------------
-    def _snapshot(self) -> SessionState:
-        """构造当前会话快照；saved_at 由 SessionStore 填写。"""
-        return SessionState(
-            folder=self._session_folder,
-            current_path=str(self._current_path) if self._current_path else "",
-            index=max(0, self._playlist.index),
-            position_ms=max(0, int(self._last_position_ms)),
-            duration_ms=max(0, int(self._last_duration_ms)),
-            rate=RATE_ITEMS[self._rate_box.currentIndex()][1],
-            volume=self._last_volume,
-            muted=self._muted,
-            was_playing=bool(
-                self._engine is not None and self._engine.is_playing()
-            ),
-        )
-
+    # ---------------- 观看记录（转给 SessionController） ----------------
     def _save_tick(self) -> None:
-        """5 秒节流写盘：判定交给 SavePolicy，这里只投递快照。"""
-        if not self._save_policy.should_save(
-            ready=self._engine is not None,
-            has_path=self._current_path is not None,
-            restore_pending=self._pending_seek_ms is not None,
-            position_ms=self._last_position_ms,
-        ):
-            return
-        try:
-            self._session.save(self._snapshot())   # 只投递队列，不碰磁盘
-            self._save_policy.mark_saved(self._last_position_ms)
-        except Exception as exc:
-            logger.warning("保存观看记录失败: %s", exc)
+        self.session.save_tick()
 
-    def _cancel_restore(self) -> None:
-        """用户主动打开内容后，放弃尚未完成的启动恢复。"""
-        self._flow.cancel()
-
-    # ---------------- 观看记录：恢复 ----------------
     def _restore_session(self) -> None:
-        """引擎就绪、界面稳定后调用：读记录 → 后台重建列表 → 打开断点。"""
-        if self._engine is None or self._flow.cancelled:
-            return
-        state = self._session.load()
-        if state is None or not state.auto_resume or not state.current_path:
-            return
-        path = Path(state.current_path)
-        if not path.is_file():
-            self.statusBar().showMessage("上次的视频已不存在，已跳过恢复", 6000)
-            return
-
-        self._apply_preferences(state)
-        token = self._flow.next_token()
-
-        if state.folder and Path(state.folder).is_dir():
-            # 目录遍历放后台线程：冷盘 / 网络盘 / 数百个视频都不冻结界面
-            bridge = _ScanBridge()
-            self._scan_bridge = bridge    # 持有引用，防止 QObject 被 GC
-            bridge.finished.connect(self._on_restore_scan_done)
-            self.statusBar().showMessage("正在恢复上次的播放列表…", 4000)
-            threading.Thread(
-                target=self._scan_restore_folder,
-                args=(state, token, bridge),
-                name="session-restore-scan",
-                daemon=True,
-            ).start()
-        else:
-            self._on_restore_scan_done((token, state, None))
-
-    def _apply_preferences(self, state: SessionState) -> None:
-        """恢复倍速 / 音量 / 静音；控件信号会同步给引擎，open() 也会带上。"""
-        self._rate_box.setCurrentIndex(nearest_rate_index(state.rate))
-        self._volume.setValue(state.volume)
-        self._mute_btn.setChecked(state.muted)
-
-    def _scan_restore_folder(
-        self, state: SessionState, token: int, bridge: _ScanBridge
-    ) -> None:
-        """后台线程：只做目录遍历，结果用 Qt 信号送回主线程。"""
-        try:
-            items = scan_folder(state.folder, recursive=True)
-        except PlaylistError as exc:
-            logger.warning("恢复播放列表扫描失败: %s", exc)
-            items = []
-        bridge.finished.emit((token, state, items))
-
-    def _on_restore_scan_done(self, payload) -> None:
-        """主线程：拿到扫描结果后一次性填充列表并打开断点。"""
-        token, state, items = payload
-        if (token != self._flow.token or self._flow.cancelled
-                or self._engine is None):
-            return
-        # 文件夹还在但视频都没了：退化为单文件恢复
-        if items is not None and not items:
-            items = None
-        self._begin_restore(state, items)
-
-    def _begin_restore(self, state: SessionState, items: list[Path] | None) -> None:
-        path = Path(state.current_path)
-        self._flow.restoring = True
-        try:
-            if items:
-                # 优先按绝对路径定位当前集；找不到就用存档序号兜底
-                target = os.path.normcase(os.path.abspath(state.current_path))
-                index = state.index if 0 <= state.index < len(items) else 0
-                for i, item in enumerate(items):
-                    if os.path.normcase(os.path.abspath(str(item))) == target:
-                        index = i
-                        break
-                self._playlist.load(items, index, root=state.folder)
-                self._session_folder = state.folder
-                self._refresh_playlist_ui()
-                self._play_at(index)
-            else:
-                self._session_folder = ""
-                self.open_file(str(path), reset_rate=False)
-            # open_file 是异步的：on_opened 信号一定在本方法返回之后才到主线程
-            label = f"{path.name} @ {format_time(state.position_ms)}"
-            self._flow.begin(
-                position_ms=state.position_ms,
-                was_playing=state.was_playing,
-                label=label,
-            )
-            self.statusBar().showMessage(
-                f"正在恢复上次观看：{label} …", 4000
-            )
-        finally:
-            self._flow.restoring = False
-        self._save_dirty = True
-
-    def _apply_pending_seek(self) -> None:
-        """断点 seek 的状态机驱动：决策在 ResumeFlow，副作用留在这里。
-
-        VLC 刚起播时 ``set_time()`` 会乐观返回成功、``get_time()`` 也立刻
-        报出目标值，随后 demux 真正开始又把位置冲回 0。因此必须「提交 →
-        隔一拍校验 → 未落地重试」，且重试次数有限；引擎调用只往后台 worker
-        投递任务，主线程不做任何阻塞式 libvlc 调用。
-        """
-        if self._engine is None:
-            return
-        action = self._flow.plan(
-            busy=self._engine.is_busy(),
-            length_ms=self._engine.get_length_ms(),
-            seekable=self._engine.is_playing() or self._engine.is_paused(),
-            actual_ms=self._engine.get_time_ms(),
-        )
-        logger.debug(
-            "恢复 seek 决策: action=%s 第 %d 拍 pending=%s",
-            action, self._flow.seek_attempts, self._flow.pending_seek_ms,
-        )
-        if action == "idle":
-            return
-        if action in ("retry", "submit"):
-            if action == "submit":
-                target = self._flow.target(self._engine.get_length_ms())
-                if target > 0:
-                    try:
-                        self._engine.set_time_ms(target)
-                    except Exception as exc:
-                        logger.warning("恢复播放位置失败: %s", exc)
-            # 提交与校验必须分两拍；target=0（片尾 / 起点）也要走这一拍
-            QTimer.singleShot(SEEK_RETRY_MS, self._apply_pending_seek)
-            return
-
-        if self._flow.give_up:
-            logger.warning(
-                "恢复播放位置未能确认: 目标 %s ms，实际 %d ms",
-                self._flow.pending_seek_ms, self._flow.last_actual_ms,
-            )
-        label = self._flow.label
-        was_playing = self._flow.was_playing
-        try:
-            if self._grid is not None:
-                self._grid.sync_from_time()
-            if not was_playing:
-                self._engine.pause()
-        except Exception as exc:
-            logger.warning("恢复播放状态失败: %s", exc)
-        finally:
-            self._flow.finish()
-            self._refresh_frame_info()
-            tip = "（继续播放）" if was_playing else "（空格继续播放）"
-            self.statusBar().showMessage(
-                f"已恢复上次观看：{label}{tip}", 8000
-            )
+        self.session.restore()
 
     # ---------------- 引擎后台线程通知（已转到 Qt 主线程）----------------
     def _on_engine_opened(self) -> None:
         """新视频在后台加载完成，此时才做依赖新媒体的 fps / 帧序号校准。"""
         if self._grid is not None:
             self._grid.reset()
-        self._advancing = True
-        if self._pending_seek_ms is not None:
-            # VLC 刚 play() 时可能还没解析出时长，延迟一拍再 seek（不阻塞）
-            self._flow.on_media_opened()
-            QTimer.singleShot(SEEK_RETRY_MS, self._apply_pending_seek)
-            return
-        self._refresh_frame_info()
+        self.playlist.mark_media_opened()
+        if self.session.on_media_opened():
+            return   # 恢复流程已接管断点 seek
+        self.refresh_frame_info()
         if self._current_path is not None:
             self.statusBar().showMessage(
                 f"已打开 {self._current_path.name}  |  {HINT}", 3000
@@ -1083,36 +825,30 @@ class MainWindow(QMainWindow):
     def _on_engine_failed(self, message: str) -> None:
         """后台任务失败：只提示状态栏，不弹模态框打断用户操作。"""
         logger.error("播放引擎后台任务失败: %s", message)
-        self._flow.abort()
+        self.session.abort()
         self.statusBar().showMessage(f"操作失败: {message}", 8000)
 
     # ---------------- 定时刷新 ----------------
-    def _try_auto_advance(self) -> None:
-        """播完自动切下一个。
-
-        200ms 轮询与 libvlc 结束事件都汇聚到这里：Ended 状态只消费一次，
-        等新视频 state 离开 Ended 后才解锁，避免连续 tick 连跳多个视频。
-        手动「停止」会把 _expect_end 置 False，因此不会误续播。
-        后台正在切换媒体时直接跳过，不与 worker 线程争用 libvlc。
-        """
-        if self._engine is None or self._engine.is_busy():
-            return
-        if not self._engine.is_end_reached():
-            self._advancing = False
-            return
-        if self._expect_end and not self._advancing:
-            self._advancing = True
-            self._play_next(auto=True)
-
     def _on_media_end(self) -> None:
-        """libvlc 结束事件（已由 Qt 转到主线程），与轮询共用同一判定。"""
+        """引擎结束事件（已由 Qt 转到主线程），与轮询共用同一判定。"""
         try:
-            self._try_auto_advance()
+            self.playlist.try_auto_advance(self._engine)
         except Exception as exc:
             logger.warning("处理播放结束事件异常: %s", exc)
 
+    def _report_playback_error(self) -> None:
+        """播放引擎进入 Error 状态：写一条日志 + 状态栏提示，每个文件只报一次。"""
+        path = self._current_path
+        if path is None or path == self._error_path_reported:
+            return
+        self._error_path_reported = path
+        logger.error("播放引擎进入 Error 状态（无法解码或播放失败）: %s", path)
+        self.statusBar().showMessage(
+            f"无法播放 {path.name}：文件可能损坏，或缺少对应解码器", 10000
+        )
+
     def _tick(self) -> None:
-        # 心跳必须在所有 early return 之前：主线程被 VLC / 消息循环卡住时，
+        # 心跳必须在所有 early return 之前：主线程被引擎 / 消息循环卡住时，
         # 恢复后第一拍就能把停顿时长写进文件日志，即使没开 py-spy 也有证据。
         now = time.monotonic()
         if self._last_tick_at:
@@ -1125,35 +861,36 @@ class MainWindow(QMainWindow):
                 )
         self._last_tick_at = now
         if self._engine is None or self._engine.is_busy():
-            # 后台正在打开/停止媒体：跳过本轮全部 libvlc 查询，避免竞态
+            # 后台正在打开/停止媒体：跳过本轮全部引擎查询，避免竞态
             return
         try:
-            self._try_auto_advance()   # 播完自动切下一个（轮询兜底）
+            self.playlist.try_auto_advance(self._engine)   # 播完自动切下一个
+            if self._engine.is_error():
+                self._report_playback_error()
 
             length = self._engine.get_length_ms()
             current = self._engine.get_time_ms()
-            # 缓存给存档用：退出时不必再为「最后 200ms」额外查询 libvlc
-            self._last_position_ms = current
-            self._last_duration_ms = length
+            # 同步给存档：退出时不必再为「最后 200ms」额外查询引擎
+            self.session.note_position(current, length)
             if not self._dragging:
-                if length > 0:
-                    self._progress.setValue(int(current / length * PROGRESS_MAX))
-                self._time_label.setText(
-                    f"{format_time(current)} / {format_time(length)}"
-                )
-            # 刚打开视频时 VLC 可能还拿不到 fps，持续重试直到读到真实值
+                self._update_progress(current, length)
+            # 刚打开视频时引擎可能还拿不到 fps，持续重试直到读到真实值
             if self._grid is not None and self._grid.is_assumed_fps:
                 self._grid.refresh()
-            self._refresh_frame_info()
+            self.refresh_frame_info()
         except Exception as exc:
             logger.debug("刷新状态失败: %s", exc)
 
-    def _refresh_frame_info(self) -> None:
-        if self._grid is None:
-            return
-        flag = " (估)" if self._grid.is_assumed_fps else ""
-        self._frame_label.setText(
-            f"帧 {self._grid.index}  |  {self._grid.fps:.3f} fps{flag}"
+    def _update_progress(self, current_ms: int, length_ms: int) -> None:
+        """进度条按毫秒刻度：范围直接等于时长，避免千分比量化丢精度。"""
+        if length_ms > 0:
+            if self._progress.maximum() != length_ms:
+                self._progress.setRange(0, length_ms)
+            self._progress.setValue(min(max(0, current_ms), length_ms))
+        elif self._progress.maximum() != PROGRESS_MAX:
+            self._progress.setRange(0, PROGRESS_MAX)
+        self._time_label.setText(
+            f"{format_clock(current_ms)} / {format_clock(length_ms)}"
         )
 
     # ---------------- 通用 ----------------
@@ -1164,27 +901,20 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802
         logger.info("=== 退出 %s v%s ===", app_meta.APP_NAME, app_meta.__version__)
         self._closing = True
-        self._stop_boot_watchdog()
+        if self._restore_timer is not None:
+            self._restore_timer.stop()
+            self._restore_timer = None
         try:
             self._timer.stop()
             self._save_timer.stop()
             self._video.stop_click_poll()
-            if self._engine is not None and not self._engine.is_busy():
-                try:
-                    self._last_position_ms = self._engine.get_time_ms()
-                    self._last_duration_ms = self._engine.get_length_ms()
-                except Exception:
-                    pass   # 用 _tick 缓存值兜底即可
-            if (self._current_path is not None and self._engine is not None
-                    and self._pending_seek_ms is None):
-                # 同步原子写最终快照（<1ms），不等后台队列，关窗不拖慢
-                # 引擎没就绪 / 恢复未完成时不写，避免用空状态覆盖已有记录
-                self._session.flush(self._snapshot())
+            # 同步原子写最终快照（<1ms），不等后台队列，关窗不拖慢
+            self.session.save_final()
         except Exception as exc:
             logger.warning("保存观看记录失败: %s", exc)
         try:
             if self._engine is not None:
-                # release 走引擎后台线程，不会在关窗时卡住 5 秒
+                # release 走引擎后台线程，不会在关窗时卡住
                 self._engine.release()
         except Exception as exc:
             logger.warning("退出清理异常: %s", exc)

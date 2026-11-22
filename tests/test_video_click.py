@@ -177,7 +177,7 @@ class MainWindowClickWiringTests(unittest.TestCase):
 
         fake = FakeEngine(0)
         with patch("ui.main_window.VlcEngine", return_value=fake), \
-                patch("ui.main_window.SessionStore"):
+                patch("ui.session_controller.SessionStore"):
             window = MainWindow()
             window.show()
             window.init_engine(background=False)

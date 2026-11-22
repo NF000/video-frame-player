@@ -1,5 +1,14 @@
-# Windows 桌面视频逐帧播放器 - 运行依赖
-# 安装命令见交付说明 ③；VLC 运行时不通过 pip 安装，放在 vendor/vlc/
-PySide6>=6.8,<7
-python-vlc>=3.0.12118
-pyinstaller>=6.0
+# Windows Desktop Video Frame Player - runtime dependencies
+#
+# The single source of truth is pyproject.toml ([project] and
+# [project.optional-dependencies]); this file is only a thin forwarder so the
+# two lists cannot drift apart:
+#
+#     pip install -r requirements.txt      ==     pip install -e ".[build]"
+#
+# Keep this file pure ASCII: pip reads it with the system locale (cp936 on
+# Chinese Windows), so non-ASCII comments can raise UnicodeDecodeError.
+# PySide6 is the only pip runtime dep; pyinstaller is only needed for builds.
+# python-mpv is vendored in player/_vendor/mpv.py (single-file ctypes binding).
+# libmpv DLL is not installed by pip; see vendor/mpv/ or VFP_MPV_LIB_DIR.
+-e .[build]

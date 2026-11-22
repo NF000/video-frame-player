@@ -1,8 +1,11 @@
 @echo off
 REM ============================================================
-REM  Build script: Windows Desktop Video Frame Player
-REM  Requires: conda env (PySide6 + python-vlc + PyInstaller) + VLC runtime
-REM  Output:   dist\VideoFramePlayer\VideoFramePlayer.exe  (onedir)
+REM  Build script: Windows Desktop Video Frame Player (libmpv backend)
+REM  Requires: conda env (PySide6 + PyInstaller) + libmpv DLL
+REM  Output:   dist\VideoFramePlayer-v<version>\VideoFramePlayer.exe  (onedir)
+REM            The folder name lives in build\build_const.py (OUTPUT_NAME +
+REM            version suffix added by the packaging step); this script asks
+REM            it instead of hard-coding a path.
 REM
 REM  Python interpreter is chosen by priority, no hard-coded local path:
 REM    1) first argument:      build_exe.bat "D:\your\env\python.exe"
@@ -10,16 +13,12 @@ REM    2) env var PYTHON_EXE:  set PYTHON_EXE=D:\your\env\python.exe
 REM    3) active conda env:    %CONDA_PREFIX%\python.exe
 REM    4) python on PATH
 REM
-REM  VLC runtime dir: env var VLC_LIB_DIR wins, else project vendor\vlc
-REM  (same lookup order as build_exe.spec and player\vlc_runtime.py)
+REM  libmpv runtime dir: env var VFP_MPV_LIB_DIR wins, else project vendor\mpv
+REM  (same lookup order as player\mpv_runtime.py)
 REM
-REM  Runtime data (session.json / logs) lives in dist\VideoFramePlayer, which
+REM  Runtime data (session.json / logs) lives in the output folder, which
 REM  PyInstaller empties on rebuild. backup_runtime.py saves it before the
 REM  build and puts it back afterwards, so viewing history is never lost.
-REM
-REM  PyInstaller also rewrites plugin DLL mtimes, which invalidates VLC's
-REM  official plugins.dat cache and forces a slow full plugin scan on cold
-REM  start. sync_plugin_cache.py restores the original mtimes after the build.
 REM
 REM  All messages are ASCII on purpose: cmd uses the OEM code page by
 REM  default, non-ASCII text in a UTF-8 .bat would render as garbage.
@@ -32,44 +31,40 @@ if not defined PY set "PY=%PYTHON_EXE%"
 if not defined PY if defined CONDA_PREFIX if exist "%CONDA_PREFIX%\python.exe" set "PY=%CONDA_PREFIX%\python.exe"
 if not defined PY set "PY=python"
 
-set "VLCDIR=%PROJ%\vendor\vlc"
-if defined VLC_LIB_DIR set "VLCDIR=%VLC_LIB_DIR%"
+set "MPVDIR=%PROJ%\vendor\mpv"
+if defined VFP_MPV_LIB_DIR set "MPVDIR=%VFP_MPV_LIB_DIR%"
 
 echo Python: %PY%
-echo VLC   : %VLCDIR%
+echo libmpv: %MPVDIR%
 
-"%PY%" -c "import sys, PySide6, PyInstaller, importlib.util; assert importlib.util.find_spec('vlc'); print('  ' + sys.version.split()[0])" 2>nul
+"%PY%" -c "import sys, PySide6, PyInstaller; print('  ' + sys.version.split()[0])" 2>nul
 if errorlevel 1 (
-  echo [ERROR] Python not usable or missing PySide6 / python-vlc / PyInstaller: %PY%
+  echo [ERROR] Python not usable or missing PySide6 / PyInstaller: %PY%
   echo Activate the env and run: pip install -r requirements.txt
   echo Or pass an interpreter:  build_exe.bat "D:\your\env\python.exe"
   pause
   exit /b 1
 )
-if not exist "%VLCDIR%\libvlc.dll" (
-  echo [ERROR] Missing %VLCDIR%\libvlc.dll
-  echo Put libvlc.dll / libvlccore.dll / plugins from the 64-bit VLC zip there,
-  echo or set VLC_LIB_DIR to a directory that contains them.
-  pause
-  exit /b 1
-)
-if not exist "%VLCDIR%\libvlccore.dll" (
-  echo [ERROR] Missing %VLCDIR%\libvlccore.dll
-  pause
-  exit /b 1
-)
-if not exist "%VLCDIR%\plugins\" (
-  echo [ERROR] Missing plugins directory: %VLCDIR%\plugins
+if not exist "%MPVDIR%\libmpv-2.dll" (
+  echo [ERROR] Missing %MPVDIR%\libmpv-2.dll
+  echo Put the LGPL libmpv-2.dll there ^(zhongfly/mpv-winbuild^),
+  echo or set VFP_MPV_LIB_DIR to a directory that contains it.
   pause
   exit /b 1
 )
 
-REM PyInstaller empties dist\VideoFramePlayer, which is also the frozen data
+REM PyInstaller empties the dist output folder, which is also the frozen data
 REM root (session.json + logs). Save them first, put them back afterwards.
+REM Both helper scripts resolve the real output folder themselves through
+REM build\build_const.py, so renaming the artifact never leaves a stale or
+REM silently-no-op hard-coded path in this file.
 echo Backing up runtime data (session.json / logs) ...
 "%PY%" "%~dp0backup_runtime.py" backup
 if errorlevel 1 (
-  echo [WARN] Runtime data backup failed, continuing without backup.
+  echo [ERROR] Runtime data backup failed; aborting before PyInstaller wipes the dist folder.
+  echo         Your viewing data in the existing build is still intact.
+  pause
+  exit /b 1
 )
 
 echo Building with PyInstaller (onedir) ...
@@ -81,22 +76,67 @@ if errorlevel 1 (
   exit /b 1
 )
 
-REM PyInstaller rewrites DLL mtimes; restore them so the official plugins.dat
-REM cache hits instead of triggering a full cold plugin scan.
-echo Fixing VLC plugin cache timestamps ...
-"%PY%" "%~dp0sync_plugin_cache.py" "%PROJ%\dist\VideoFramePlayer\_internal\plugins"
+REM Ask build_const.py where the artifact actually landed (name is defined there).
+REM NOTE: do NOT use `for /f ... in ('"%PY%" ...')` here: cmd strips the outer
+REM quotes around a quoted executable path inside FOR. Writing the answer to a
+REM temp file and reading it with set /p is immune to that quoting trap.
+REM The probe file lives in the project's own .tmp\ (gitignored), never %TEMP%.
+set "PROBE_DIR=%PROJ%\.tmp"
+if not exist "%PROBE_DIR%" mkdir "%PROBE_DIR%"
+set "CONST_OUT=%PROBE_DIR%\vfp_build_const.txt"
+set "CONST_NAME=%PROBE_DIR%\vfp_build_name.txt"
+set "DISTDIR="
+"%PY%" "%~dp0build_const.py" > "%CONST_OUT%" 2>nul
 if errorlevel 1 (
-  echo [WARN] Plugin cache timestamp sync failed; cold start may be slow.
+  echo [ERROR] Could not resolve the dist folder: build\build_const.py failed.
+  echo         Run: "%PY%" "%~dp0build_const.py"  to see the reason.
+  del "%CONST_OUT%" 2>nul
+  pause
+  exit /b 1
 )
+set /p DISTDIR=<"%CONST_OUT%"
+del "%CONST_OUT%" 2>nul
+if not defined DISTDIR (
+  echo [ERROR] Could not resolve the dist folder; see build\build_const.py
+  pause
+  exit /b 1
+)
+if not exist "%DISTDIR%" (
+  echo [ERROR] build_const.py returned a path that does not exist: %DISTDIR%
+  pause
+  exit /b 1
+)
+REM Output base name has exactly one source: build_const.OUTPUT_NAME.
+"%PY%" "%~dp0build_const.py" --name > "%CONST_NAME%" 2>nul
+if errorlevel 1 (
+  echo [ERROR] Could not read output name: build\build_const.py --name failed.
+  del "%CONST_OUT%" 2>nul
+  del "%CONST_NAME%" 2>nul
+  pause
+  exit /b 1
+)
+set "EXENAME="
+set /p EXENAME=<"%CONST_NAME%"
+del "%CONST_NAME%" 2>nul
+if not defined EXENAME (
+  echo [ERROR] build_const.py --name returned an empty output name.
+  pause
+  exit /b 1
+)
+echo Output dir: %DISTDIR%
 
 echo Restoring runtime data ...
 "%PY%" "%~dp0backup_runtime.py" restore
 if errorlevel 1 (
-  echo [WARN] Runtime data restore failed; check .tmp\build-backup manually.
+  echo [ERROR] Runtime data restore failed; check .tmp\build-backup manually.
 )
 echo.
-echo Done: dist\VideoFramePlayer\VideoFramePlayer.exe
-echo NOTE: distribute the WHOLE folder, including _internal and plugins.
-echo       A single-file exe will break VLC plugin discovery.
+if defined DISTDIR (
+  echo Done: %DISTDIR%\%EXENAME%.exe
+) else (
+  echo Done: see %PROJ%\dist
+)
+echo NOTE: distribute the WHOLE folder, including _internal and vendor\mpv.
+echo       A single-file exe will break libmpv DLL discovery.
 pause
 endlocal

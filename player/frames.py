@@ -1,22 +1,15 @@
-"""帧网格：VLC 只有 next_frame()，**没有 previous_frame()**。
+"""帧网格：基于 mpv 原生 frame-step / frame-back-step 的单帧步进。
 
-需求里的「左键后退一帧」只能靠时间网格 seek 模拟：
+早期 VLC 引擎只有 ``next_frame()``，后退一帧只能靠
+``frame_index × (1000/fps)`` 的时间网格 seek 模拟，VFR / 长 GOP 视频会
+落到相邻关键帧。迁移到 libmpv 后 ``frame-back-step`` 是原生命令，
+这里只保留帧序号与 fps 校准（UI 状态栏显示用），后退改走原生命令。
 
-    t_n = n * (1000 / fps)
-
-这里维护帧序号 n，而不是反复读 get_time() 再减一帧，可以避免 VLC seek
-回读误差被逐次累积。
-
-精度边界（libvlc 固有限制，非本实现缺陷）：
-    * 恒定帧率 CFR 视频：准确
-    * 可变帧率 VFR / 长 GOP 视频：VLC 的 seek 落在关键帧后解码，
-      可能落到相邻帧
+对外接口保持不变，UI 与播放列表控制器无需改动。
 """
 from __future__ import annotations
 
 import logging
-
-from .engine import VlcEngine
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +17,9 @@ DEFAULT_FPS = 30.0
 
 
 class FrameGrid:
-    """基于帧序号的时间网格，负责前进/后退一帧与 fps 校准。"""
+    """维护帧序号、fps 校准，并调用引擎的原生单帧步进命令。"""
 
-    def __init__(self, engine: VlcEngine) -> None:
+    def __init__(self, engine) -> None:
         self._engine = engine
         self._fps = DEFAULT_FPS
         self._index = 0
@@ -87,15 +80,14 @@ class FrameGrid:
         return True
 
     def step_backward(self) -> bool:
-        """左键：单帧后退。仅暂停态生效；返回是否真的执行了。"""
+        """左键：单帧后退，走 mpv 原生 frame-back-step。仅暂停态生效。"""
         if not self._engine.is_paused() or self._index <= 0:
             return False
-        target_index = self._index - 1
         try:
-            self._engine.set_time_ms(int(target_index * self.frame_ms))
+            self._engine.previous_frame()
         except Exception as exc:
+            # 命令失败时不能把帧序号先减掉，否则显示与真实位置会永久错一格
             logger.warning("后退一帧失败: %s", exc)
             return False
-        # seek 失败时不能把帧序号先减掉，否则显示与真实位置会永久错一格
-        self._index = target_index
+        self._index -= 1
         return True

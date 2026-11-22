@@ -1,11 +1,11 @@
-"""承载 libvlc 视频输出的原生 QWidget，并处理「点击画面切换播放/暂停」。
+"""承载 libmpv 视频输出的原生 QWidget，并处理「点击画面切换播放/暂停」。
 
-Windows 上通过 ``libvlc_media_player_set_hwnd`` 把画面嵌入这个 widget，
+Windows 上把 widget 的原生句柄（wid）交给 libmpv，让画面嵌入其中，
 widget 尺寸变化由 Qt 布局驱动，VLC 会自动按新尺寸渲染（画面自适应窗口）。
 
 点击画面切换播放 / 暂停
 ------------------------
-libvlc 在 Windows 上会把视频输出创建成该 widget 的**原生子窗口**，鼠标消息
+libmpv 在 Windows 上会把视频输出创建成该 widget 的**原生子窗口**，鼠标消息
 可能被 vout 窗口截获，Qt 的 ``mousePressEvent`` 收不到。因此用三条互补通道，
 统一经 ``_report_click()`` 去重后只发一次 ``clicked`` 信号：
 
@@ -14,7 +14,7 @@ libvlc 在 Windows 上会把视频输出创建成该 widget 的**原生子窗口
 3. 40ms 轻量轮询 ``GetAsyncKeyState`` —— 兜底，保证嵌入窗口吞事件时仍然生效，
    只在「左键按下的边沿 + 光标位于画面内 + 顶层窗口处于活动状态」时触发。
 
-轮询只是一次 Win32 API 调用，不碰 libvlc、不做布局计算，对播放流畅度无影响。
+轮询只是一次 Win32 API 调用，不碰引擎、不做布局计算，对播放流畅度无影响。
 """
 from __future__ import annotations
 

@@ -1,0 +1,57 @@
+name: tests
+
+# 这套测试刻意做到「不需要真实 libmpv、不需要视频文件、不需要显示器」：
+# 引擎是假替身、Qt 跑 offscreen、媒体文件用临时目录里的假数据。
+# 所以它能在 CI 上跑出和本机一样的结果 —— 只在某人机器上手动执行过
+# 等于没有测试，这里把它钉进流水线。测试数量会变，别在注释里写死数字。
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit-tests:
+    name: unit tests (windows / py3.12)
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Byte-compile every module
+        run: python -m compileall -q main.py player ui build
+
+      - name: Unit tests (offscreen Qt, fake engine)
+        run: python -m unittest discover -s tests -v
+
+  build-scripts:
+    name: build script contracts
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 备份 / 产物目录解析都是纯文件系统逻辑，不需要 PySide6，
+      # 单独跑一遍可以在「命名又对不上」时立刻红，而不是等某人手工打包才发现。
+      - name: Artifact dir resolution + backup helper
+        run: python -m unittest discover -s tests -p "test_build*.py" -v

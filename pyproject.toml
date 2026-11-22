@@ -1,0 +1,57 @@
+# 项目元数据 + 依赖的唯一来源。
+#
+# 版本号不写在这里：动态从 player/app_meta.py 读取，保持「版本号只有一个来源」
+# 这条项目自己的约定（窗口标题、启动日志、打包日志都引用它）。
+# requirements.txt 只是转发到本文件，避免两份依赖清单漂移。
+#
+# 注意：仓库源码是 MIT；但 dist/ 里随包分发的 libmpv-2.dll 属于 mpv 项目，
+# 本项目使用 LGPL 构建（zhongfly/mpv-winbuild），其许可证不适用 MIT。
+# python-mpv 绑定是随项目分发的单文件（player/_vendor/mpv.py）。
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video-frame-player"
+description = "Windows 桌面视频逐帧播放器（PySide6 + libmpv）"
+readme = "README.md"
+requires-python = ">=3.12"
+dynamic = ["version"]
+license = { file = "LICENSE" }
+authors = [{ name = "NF000" }]
+keywords = ["video", "mpv", "libmpv", "pyside6", "frame-stepping", "windows"]
+classifiers = [
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Video :: Display",
+]
+dependencies = [
+    # python-mpv 是随项目分发的单文件绑定（player/_vendor/mpv.py），不走 pip；
+    # libmpv-2.dll 由 player/mpv_runtime.py 从 vendor/mpv/ 或 VFP_MPV_LIB_DIR 定位。
+    "PySide6>=6.8,<7",
+]
+
+[project.optional-dependencies]
+# 只有打包 exe 需要；日常运行不需要 PyInstaller。
+build = ["pyinstaller>=6.0"]
+
+[project.urls]
+Homepage = "https://github.com/NF000/video-frame-player"
+Repository = "https://github.com/NF000/video-frame-player"
+
+[tool.setuptools]
+# 应用型项目：包 + 子包 + 一个入口模块，不做 console script（GUI 入口由
+# main.py / PyInstaller 负责，加了入口反而多一层需要维护的包装）。
+# player._vendor 必须单独列出：setuptools 的 packages 不会递归包含子包，
+# 漏掉它则 `pip install .`（非 editable）拿不到 python-mpv 单文件绑定。
+packages = ["player", "player._vendor", "ui"]
+py-modules = ["main"]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+version = { attr = "player.app_meta.__version__" }

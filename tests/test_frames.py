@@ -1,7 +1,7 @@
-"""帧网格：fps 校准、单帧前进 / 后退、seek 失败回滚的回归测试。
+"""帧网格：fps 校准、原生单帧前进 / 后退、命令失败回滚的回归测试。
 
-VLC 只有 next_frame()，后退靠「帧序号 × 帧间隔」的时间网格 seek 模拟；
-这组测试锁定它的精度边界与失败行为，不依赖真实 VLC。
+迁移到 libmpv 后后退走引擎原生 ``frame-back-step``，不再靠时间网格
+seek 模拟；这组测试锁定帧序号维护与失败行为，不依赖真实 mpv。
 """
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ class FakeEngine:
         self.time_ms = time_ms
         self.paused = paused
         self.next_frame_calls = 0
-        self.seek_calls: list[int] = []
-        self.fail_seek = False
+        self.previous_frame_calls = 0
+        self.fail_step = False
 
     def is_paused(self) -> bool:
         return self.paused
@@ -32,13 +32,14 @@ class FakeEngine:
         return self.time_ms
 
     def next_frame(self) -> None:
+        if self.fail_step:
+            raise RuntimeError("frame-step failed")
         self.next_frame_calls += 1
 
-    def set_time_ms(self, ms: int) -> None:
-        if self.fail_seek:
-            raise RuntimeError("seek failed")
-        self.seek_calls.append(int(ms))
-        self.time_ms = int(ms)
+    def previous_frame(self) -> None:
+        if self.fail_step:
+            raise RuntimeError("frame-back-step failed")
+        self.previous_frame_calls += 1
 
 
 class FrameGridTests(unittest.TestCase):
@@ -90,7 +91,7 @@ class FrameGridTests(unittest.TestCase):
         self.assertEqual(engine.next_frame_calls, 0)
         self.assertEqual(grid.index, 0)
 
-    def test_step_forward_uses_vlc_next_frame(self) -> None:
+    def test_step_forward_uses_native_next_frame(self) -> None:
         engine = FakeEngine(paused=True)
         grid = FrameGrid(engine)
         grid.reset()
@@ -98,13 +99,13 @@ class FrameGridTests(unittest.TestCase):
         self.assertEqual(engine.next_frame_calls, 1)
         self.assertEqual(grid.index, 1)
 
-    def test_step_backward_seeks_previous_grid_position(self) -> None:
+    def test_step_backward_uses_native_frame_back_step(self) -> None:
         engine = FakeEngine(fps=25.0, time_ms=2000)
         grid = FrameGrid(engine)
         grid.reset()
         self.assertEqual(grid.index, 50)
         self.assertTrue(grid.step_backward())
-        self.assertEqual(engine.seek_calls, [1960])  # 49 * 40
+        self.assertEqual(engine.previous_frame_calls, 1)
         self.assertEqual(grid.index, 49)
 
     def test_step_backward_at_first_frame_is_noop(self) -> None:
@@ -112,7 +113,7 @@ class FrameGridTests(unittest.TestCase):
         grid = FrameGrid(engine)
         grid.reset()
         self.assertFalse(grid.step_backward())
-        self.assertEqual(engine.seek_calls, [])
+        self.assertEqual(engine.previous_frame_calls, 0)
         self.assertEqual(grid.index, 0)
 
     def test_step_backward_requires_paused(self) -> None:
@@ -121,20 +122,20 @@ class FrameGridTests(unittest.TestCase):
         grid.reset()
         grid.sync_from_time()
         self.assertFalse(grid.step_backward())
-        self.assertEqual(engine.seek_calls, [])
+        self.assertEqual(engine.previous_frame_calls, 0)
 
-    def test_failed_seek_does_not_move_index(self) -> None:
+    def test_failed_back_step_does_not_move_index(self) -> None:
         # 回归：以前先减 _index 再 seek，失败时显示与真实位置会永久错一格
         engine = FakeEngine(fps=25.0, time_ms=2000)
         grid = FrameGrid(engine)
         grid.reset()
         self.assertEqual(grid.index, 50)
-        engine.fail_seek = True
+        engine.fail_step = True
         self.assertFalse(grid.step_backward())
         self.assertEqual(grid.index, 50)
-        engine.fail_seek = False
+        engine.fail_step = False
         self.assertTrue(grid.step_backward())
-        self.assertEqual(engine.seek_calls, [1960])
+        self.assertEqual(engine.previous_frame_calls, 1)
         self.assertEqual(grid.index, 49)
 
     def test_reset_clears_index_and_fps(self) -> None:

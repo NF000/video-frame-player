@@ -31,7 +31,9 @@ class AppMetaTests(unittest.TestCase):
 class LogSetupTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        # data_root() 内部 resolve()，CI runner 上 tempfile 给的是 8.3 短名
+        # (RUNNER~1)，不 resolve 会和展开后的长路径比较失败。
+        self.root = Path(self._tmp.name).resolve()
         self._logger = logging.getLogger()
         self._original_handlers = list(self._logger.handlers)
         self._original_level = self._logger.level

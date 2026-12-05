@@ -1,7 +1,7 @@
 """承载 libmpv 视频输出的原生 QWidget，并处理「点击画面切换播放/暂停」。
 
 Windows 上把 widget 的原生句柄（wid）交给 libmpv，让画面嵌入其中，
-widget 尺寸变化由 Qt 布局驱动，VLC 会自动按新尺寸渲染（画面自适应窗口）。
+widget 尺寸变化由 Qt 布局驱动，libmpv 会自动按新尺寸渲染（画面自适应窗口）。
 
 点击画面切换播放 / 暂停
 ------------------------
@@ -79,7 +79,7 @@ class VideoWidget(QWidget):
         )
         self.setMinimumSize(320, 180)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        # 显式拥有原生 HWND：VLC 嵌入与 WM_PARENTNOTIFY 都依赖它
+        # 显式拥有原生 HWND：libmpv 嵌入与 WM_PARENTNOTIFY 都依赖它
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
 
         self._last_click_at = 0.0
@@ -110,9 +110,9 @@ class VideoWidget(QWidget):
         super().mousePressEvent(event)
 
     def nativeEvent(self, eventType, message):  # noqa: N802
-        """VLC 的原生子窗口被点击时，父窗口会收到 WM_PARENTNOTIFY。
+        """libmpv 的原生子窗口被点击时，父窗口会收到 WM_PARENTNOTIFY。
 
-        这个钩子会被 Qt 用于**每一条** Windows 消息，VLC 播放时消息量很大，
+        这个钩子会被 Qt 用于**每一条** Windows 消息，播放时消息量很大，
         因此这里必须极轻：先做类型/消息号短路，绝大多数消息只做一两次
         整数比较就返回，不构造 ctypes 对象、不查 QWidget 几何、不抛异常。
         任何异常都静默跳过，绝不因为兜底逻辑影响视频输出。

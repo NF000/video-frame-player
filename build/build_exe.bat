@@ -2,10 +2,10 @@
 REM ============================================================
 REM  Build script: Windows Desktop Video Frame Player (libmpv backend)
 REM  Requires: conda env (PySide6 + PyInstaller) + libmpv DLL
-REM  Output:   dist\VideoFramePlayer-v<version>\VideoFramePlayer.exe  (onedir)
-REM            The folder name lives in build\build_const.py (OUTPUT_NAME +
-REM            version suffix added by the packaging step); this script asks
-REM            it instead of hard-coding a path.
+REM  Output:   dist\VideoFramePlayer\VideoFramePlayer.exe  (onedir)
+REM            The folder name lives in build\build_const.py (OUTPUT_NAME,
+REM            fixed, no version suffix); this script asks it instead of
+REM            hard-coding a path.
 REM
 REM  Python interpreter is chosen by priority, no hard-coded local path:
 REM    1) first argument:      build_exe.bat "D:\your\env\python.exe"

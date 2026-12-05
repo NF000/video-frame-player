@@ -60,8 +60,7 @@ python main.py
 ## libmpv 运行时（必读）
 
 `python-mpv` 只是 ctypes 绑定，**不自带 `libmpv-2.dll`**。仓库不含
-`vendor/vlc/` 或 `vendor/mpv/`（第三方二进制，已被 `.gitignore` 排除），
-clone 之后需提供运行时：
+`vendor/mpv/`（第三方二进制，已被 `.gitignore` 排除），clone 之后需提供运行时：
 
 1. **项目内置（推荐，打包也走这条）**：下载 **LGPL 构建**的
    `mpv-dev-lgpl-x86_64`（<https://github.com/zhongfly/mpv-winbuild/releases>），
@@ -83,16 +82,16 @@ clone 之后需提供运行时：
 build\build_exe.bat
 ```
 
-产物：`dist\VideoFramePlayer-v<版本>\VideoFramePlayer.exe`（onedir 模式）。
+产物：`dist\VideoFramePlayer\VideoFramePlayer.exe`（onedir 模式；目录名固定，不随版本号变化）。
 
-**产物目录名只有一个来源**：`build/build_const.py` 的 `OUTPUT_NAME`。
+**产物目录名只有一个来源**：`build/build_const.py` 的 `OUTPUT_NAME`（当前值 `VideoFramePlayer`，无版本后缀）。
 `build_exe.spec`、`build_exe.bat`、`backup_runtime.py` 都从这里取名字或调用
 `resolve_dist_dir()` 解析，改产物目录名不会留下任何写死的旧路径。解析顺序：
 
 1. 显式传入的目录名（脚本参数）；
 2. 环境变量 `VFP_DIST_DIR`；
 3. `dist/VideoFramePlayer`（原样命名的产物）；
-4. `dist/VideoFramePlayer*` 中 mtime 最新的一份（版本化命名，如 `VideoFramePlayer-v0.5.0`）。
+4. `dist/VideoFramePlayer*` 中 mtime 最新的一份（兼容旧版本化命名，如 `VideoFramePlayer-v0.3.1`；当前产物已不带版本后缀）。
 
 `dist/` 还不存在（首次打包）视为正常，安静跳过；`dist/` 存在却对不上号则**报错退出**（`backup` 返回码 2），不会再出现「保险静默失效、构建输出一切正常」。想知道脚本会认哪个目录：
 
@@ -101,7 +100,7 @@ python build/build_const.py          # 打印解析到的分发目录，找不�
 python build/build_const.py --name   # 只打印产物基名 VideoFramePlayer
 ```
 
-**分发时必须把整个 `VideoFramePlayer-v<版本>` 文件夹一起给出**（含 `_internal\`，其中 `_internal\vendor\mpv\libmpv-2.dll` 是播放内核），只发单个 exe 会导致找不到 DLL。
+**分发时必须把整个 `VideoFramePlayer` 文件夹一起给出**（含 `_internal\`，其中 `_internal\vendor\mpv\libmpv-2.dll` 是播放内核），只发单个 exe 会导致找不到 DLL。
 
 > **运行数据也在这个文件夹里**：冻结态的数据根就是 exe 所在文件夹，观看记录 `session.json` 与日志 `logs\app.log` 都写在里面；整个文件夹搬到别的盘/机器时记录跟着走。把文件夹复制给别人之前，删掉 `session.json` 和 `logs\` 即可清除自己的观看进度与诊断记录。源码运行（`python main.py`）时两者写在工程根。
 
@@ -125,7 +124,7 @@ python build/backup_runtime.py restore
 ### 打包坑点
 
 - 64 位 Python 必须配 64 位 `libmpv-2.dll`，位数不一致直接 `WinError 193`。
-- 用 onedir 而非 onefile：98MB DLL 每次解压到临时目录会显著拖慢启动；实测 onedir 产物 **216MB**（旧 VLC 版 263MB，省 47MB / 18%），其中 DLL 98MB、PySide6 + Python 运行时约 110MB，exe 本体仅 2.3MB。
+- 用 onedir 而非 onefile：99MB DLL 每次解压到临时目录会显著拖慢启动；实测 onedir 产物 **183MB**（初版 216MB → 打包层瘦身省 33MB / 15%；更早的 VLC 版 263MB），其中 libmpv DLL 99MB、PySide6 目录约 67MB（含 `opengl32sw.dll` 软件渲染后备 20MB）、Python 运行时散文件约 14MB、shiboken6 约 2MB，exe 本体仅 2.3MB。
 - 想要更小的单文件需上 Nuitka onefile + 精简解码器的自定义 libmpv；本机未装 Nuitka，且项目没有跨平台 / 极致包体需求，故保留 onedir（删文件夹即卸载，双击即用）。
 - 只分发 LGPL 构建的 DLL；GPL 版会引入源码披露义务。
 - conda 环境的 `ffi-8.dll` / `libbz2.dll` / `liblzma.dll` 放在 `Library\bin`，PyInstaller 分析不到，spec 里已显式带上（python-mpv 走 ctypes，`ffi-8.dll` 尤其关键）。
@@ -197,7 +196,7 @@ vendor/mpv/                 （不入库）LGPL 版 libmpv-2.dll
 | 编号 | 原规格 | 采用方案 | 理由与验证依据 |
 | --- | --- | --- | --- |
 | R1 | 控制器「只通过 3–6 个宿主接口」回看窗口、可脱离主窗口单测（README 旧表述） | 保留 session 控制器现有细粒度宿主接口（约 12 个），不硬压缩；补齐 `test_session_controller.py` 独立单测 | 接口数由职责决定，强压只会把状态塞进不透明 blob。真正要守的是「不依赖 MainWindow」，已由 FakeHost 单测钉住。 |
-| R2 | 主窗口「从 1060 行降到约 880 行」（旧表述） | 更正为「从 1191 行降到 905 行」 | 原数字与实际对不上；按 `wc -l` 实测纠正（905 为 v0.5.0 迁移后实测值）。 |
+| R2 | 主窗口「从 1060 行降到约 880 行」（旧表述） | 更正为「从 1191 行降到 921 行」 | 原数字与实际对不上；按 `wc -l` 实测纠正（921 为 v0.5.0 迁移后实测值）。 |
 | R3 | 「焦点在时间码输入框时空格与方向键不触发快捷键」 | `F` 全屏不受该守卫影响 | 原实现连 `F` 也拦截，超出规格且是功能回退。 |
 | R4 | 「dist 不存在安静跳过；存在但对不上号报错退出」 | backup 安静跳过、根存在但解析失败必抛错，两者对齐 | 原实现两套行为；新增守门测试。 |
 | R5 | 「报错退出，不再出现保险静默失效」 | `build_exe.bat` 备份失败改为 `exit /b 1` 中止构建 | 原实现备份失败继续，PyInstaller 清空目录后观看数据实际丢失仍打印 Done。 |
@@ -222,7 +221,8 @@ vendor/mpv/                 （不入库）LGPL 版 libmpv-2.dll
 | M4 | Step3「删掉模拟帧网格」 | 删除的是 `n × (1000/fps)` **时间网格模拟后退逻辑**；`FrameGrid` 作为帧号 / fps 显示组件保留，`step_backward()` 改调引擎 `previous_frame()` | mpv 原生 `frame-back-step` 在 VFR / 长 GOP 也精确；UI 与控制器接口零变化，`test_frames.py` 改为验证原生调用。删除的是模拟算法，不是整个组件——否则帧号显示也要重写。 |
 | M5 | `MainWindow` 的 78 秒后台引导线程 + 进度看门狗 + `_BootBridge` | 整块删除，初始化同步完成 | mpv 构造几十毫秒；删掉约 80 行并发代码与竞态面。`init_engine(background=...)` 参数保留兼容 e2e 脚本但不再改变行为。 |
 | M6 | GPL 版 `libmpv-2.dll`（116MB）+ GPL 源码义务 | 改用 zhongfly/mpv-winbuild 的 LGPL 构建（98MB） | MIT 项目可合规闭源分发。体积收益小于早期估算（DLL 含完整解码器），但启动与帧精度收益确定。 |
-| M8 | 四步路线 Step4「最终单文件约 80MB」 | 保留 PyInstaller onedir，实测 216MB（旧版 263MB） | 80MB 估算建立在「精简 libmpv」假设上；实际 LGPL DLL 就有 98MB，加 PySide6 + Python 运行时约 110MB，onefile 反复解压反而更慢。本机无 Nuitka，且项目无极致包体需求，按「删文件夹即卸载」习惯保留 onedir。此项**未达成原数字目标**，属已知偏差而非实现遗漏。 |
+| M8 | 四步路线 Step4「最终单文件约 80MB」 | 保留 PyInstaller onedir，实测 183MB（初版 216MB、旧版 263MB） | 80MB 估算建立在「精简 libmpv」假设上；实际 LGPL DLL 就有 98MB，onefile 反复解压反而更慢。本机无 Nuitka，且项目无极致包体需求，按「删文件夹即卸载」习惯保留 onedir。此项**未达成原数字目标**，属已知偏差而非实现遗漏。 |
+| M9 | 216MB 产物中混进大量未使用组件 | `build_exe.spec` 在 `Analysis` 后按名字过滤 `a.binaries` / `a.datas`，删掉 Qt6 Quick/Qml/Pdf 系列 DLL、翻译包、无用的网络库（ssl/OpenSSL/QtNetwork/_hashlib）与插件，产物降到 183MB | spec 的 `excludes` 只挡 Python 模块，挡不住 PySide6 hook 收集的 Qt 二进制家族。实测 Core/Gui/Widgets/Svg/OpenGL 只互相依赖，不碰被删项；项目全代码零网络与 hashlib 调用，删网络库后 hashlib 走纯 Python 回退。178 单测全绿，打包 exe offscreen 启动日志显示引擎构造 89.85ms、DLL 定位正常，功能与性能零损失。**未动任何业务代码**。 |
 | M7 | `SessionStore` 的 writer 线程无显式停止入口 | 新增 `close()` 投递退出哨兵；测试 tearDown 调用 | 同进程反复创建 store 时线程累积，实测会触发 `Fatal Python error: Aborted`；加 `close()` 后 178 测试稳定全绿。 |
 
 ### 启动阶段（v0.5.0 起）
@@ -277,7 +277,7 @@ vendor/mpv/                 （不入库）LGPL 版 libmpv-2.dll
 | 形态 | 数据根 | 存档路径 |
 | --- | --- | --- |
 | 源码运行 `python main.py` | 工程根 | `<工程根>\session.json` |
-| 打包 exe（onedir） | exe 所在分发文件夹 | `dist\VideoFramePlayer-v<版本>\session.json` |
+| 打包 exe（onedir） | exe 所在分发文件夹 | `dist\VideoFramePlayer\session.json` |
 | 显式设置 `VFP_DATA_DIR` | 环境变量指定的目录 | `<VFP_DATA_DIR>\session.json` |
 
 `VFP_DATA_DIR` 是唯一的逃生口，用于只读介质 / 权限受限的部署。**不设置时绝不会落到** `%APPDATA%`、`%LOCALAPPDATA%`、`%TEMP%` 或 `Path.home()`；`.gitignore` 已忽略 `session.json` 及其临时/归档文件，clone 后不会继承别人看到哪一集。

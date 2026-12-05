@@ -2,10 +2,10 @@
 
 问题
 ----
-PyInstaller 的 ``COLLECT`` 会先清空分发目录（默认 ``dist/VideoFramePlayer-<版本>``，
-实际名字与解析规则见 ``build/build_const.py``），而冻结态的数据根恰好就是这个
-文件夹（``session.json`` 与 ``logs/app.log`` 都写在里面）。于是每次重打包都会
-把用户的观看进度和卡顿诊断日志一起删掉，只能手工备份。
+PyInstaller 的 ``COLLECT`` 会先清空分发目录（当前固定 ``dist/VideoFramePlayer``，
+历史上曾用版本化命名；实际名字与解析规则见 ``build/build_const.py``），而冻结态
+的数据根恰好就是这个文件夹（``session.json`` 与 ``logs/app.log`` 都写在里面）。
+于是每次重打包都会把用户的观看进度和卡顿诊断日志一起删掉，只能手工备份。
 
 方案
 ----

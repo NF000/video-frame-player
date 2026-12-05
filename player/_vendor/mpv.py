@@ -15,7 +15,9 @@
 # warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License and the GNU
 # Lesser General Public License for more details.
 #
-# You can find copies of the GPLv2 and LGPLv2.1 licenses in the project repository's LICENSE.GPL and LICENSE.LGPL files.
+# NOTE (video-frame-player): the full GPLv2 and LGPLv2.1 license texts ship
+# with this project under <project>/licenses/ (COPYING.GPL-2.0, COPYING.LGPL-2.1)
+# and are copied into _internal/licenses/ in packaged builds.
 
 __version__ = '1.0.8'
 
@@ -35,19 +37,26 @@ import re
 import traceback
 
 if os.name == 'nt':
-    # Note: mpv-2.dll with API version 2 corresponds to mpv v0.35.0. Most things should work with the fallback, too.
-    names = ['mpv-2.dll', 'libmpv-2.dll', 'mpv-1.dll']
-    for name in names:
-        dll = ctypes.util.find_library(name)
-        if dll:
-            break
-    else:
+    # NOTE (video-frame-player): prefer the DLL path already validated by
+    # player/mpv_runtime.py (VFP_MPV_DLL_PATH). Without this, find_library()
+    # picks "mpv-2.dll" from anywhere on %PATH% ahead of the validated
+    # "libmpv-2.dll", so a same-named DLL could be loaded instead. Fall back
+    # to upstream's lookup only when the host has not set the variable.
+    dll = os.environ.get('VFP_MPV_DLL_PATH', '')
+    if not (dll and os.path.isabs(dll) and os.path.isfile(dll)):
+        # Note: mpv-2.dll with API version 2 corresponds to mpv v0.35.0. Most things should work with the fallback, too.
+        names = ['mpv-2.dll', 'libmpv-2.dll', 'mpv-1.dll']
         for name in names:
-            dll = os.path.join(os.path.dirname(__file__), name)
-            if os.path.isfile(dll):
+            dll = ctypes.util.find_library(name)
+            if dll:
                 break
         else:
-            raise OSError('Cannot find mpv-1.dll, mpv-2.dll or libmpv-2.dll in your system %PATH%. One way to deal with this is to ship the dll with your script and put the directory your script is in into %PATH% before "import mpv": os.environ["PATH"] = os.path.dirname(__file__) + os.pathsep + os.environ["PATH"] If mpv-1.dll is located elsewhere, you can add that path to os.environ["PATH"].')
+            for name in names:
+                dll = os.path.join(os.path.dirname(__file__), name)
+                if os.path.isfile(dll):
+                    break
+            else:
+                raise OSError('Cannot find mpv-1.dll, mpv-2.dll or libmpv-2.dll in your system %PATH%. One way to deal with this is to ship the dll with your script and put the directory your script is in into %PATH% before "import mpv": os.environ["PATH"] = os.path.dirname(__file__) + os.pathsep + os.environ["PATH"] If mpv-1.dll is located elsewhere, you can add that path to os.environ["PATH"].')
 
     try:
         # flags argument: LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR

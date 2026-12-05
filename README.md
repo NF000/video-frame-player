@@ -72,6 +72,12 @@ python main.py
 冻结态 `<exe 同级>\_internal\vendor\mpv\`（Nuitka 构建则是 exe 同级）。
 **Python 与 DLL 必须同为 64 位**，否则加载会报 `WinError 193`。
 
+> **加载路径绑定（安全加固）**：`prepare()` 校验通过后，把 DLL 绝对路径写进内部变量
+> `VFP_MPV_DLL_PATH`，vendored `mpv.py` 在 Windows 上优先且只用这个路径调用 `CDLL`。
+> 这样即使 PATH 上有同名 `mpv-2.dll` 也不会被抢先加载（名称混淆隐患，已由本地哨兵验证
+> `find_library('mpv-2.dll')` 确实会命中 PATH 项）；加载路径与校验路径始终一致。
+> 该变量由 `prepare()` 自动设置，用户无需手动配置。
+
 > **许可证**：请务必用 **LGPL 构建**。mpv 默认是 GPL-2.0+，只有 LGPL
 > 变体才能在本项目 MIT 源码下闭源分发而不背 GPL 源码义务。GPL 版
 > `libmpv-2.dll` 约 116MB，LGPL 版约 98MB（都含完整解码器）。
@@ -136,7 +142,7 @@ python build/backup_runtime.py restore
 main.py                     程序入口（日志初始化 → Qt → 同步初始化引擎）
 player/app_meta.py          版本号 / 窗口标题的唯一来源
 player/log_setup.py         控制台 + 项目内滚动文件日志、启动现场
-player/mpv_runtime.py       libmpv DLL 定位与 PATH 注入（必须在 import mpv 之前）
+player/mpv_runtime.py       libmpv DLL 定位、PATH 注入与绝对路径绑定（必须在 import mpv 之前）
 player/engine.py            播放引擎公共契约（EngineError / SUPPORTED_SUFFIXES）
 player/mpv_engine.py        libmpv 引擎：后台串行 worker + 50ms 状态快照 + 原生帧步进
 player/_vendor/mpv.py       python-mpv 单文件绑定（第三方源码，LGPL 随 DLL）
@@ -158,6 +164,8 @@ tests/e2e/e2e_session.py    真实引擎两进程断点验证（手工运行）
 .github/workflows/tests.yml  CI：Windows + Python 3.12 跑单测、打包脚本单测与 compileall
 pyproject.toml              包元数据与依赖的唯一来源（版本号动态读 player.app_meta）
 LICENSE                      MIT（仅覆盖本仓库源码；分发的 libmpv DLL 是 LGPL）
+licenses/COPYING.LGPL-2.1    LGPL-2.1 官方全文（随 DLL 分发）
+licenses/COPYING.GPL-2.0     GPL-2.0 官方全文（python-mpv 双许可之一）
 requirements.txt             pip 转发到 pyproject（`-e .[build]`）
 vendor/mpv/                 （不入库）LGPL 版 libmpv-2.dll
 ```
@@ -166,7 +174,14 @@ vendor/mpv/                 （不入库）LGPL 版 libmpv-2.dll
 
 ## 许可证
 
-本仓库源码采用 **MIT**，见 `LICENSE`。分发目录里的 `libmpv-2.dll` 不适用 MIT，本项目使用 **LGPL** 构建（<https://github.com/zhongfly/mpv-winbuild>），再分发时需一并提供该构建的源码获取方式并遵守 LGPL 条款。`player/_vendor/mpv.py` 的许可证随所选 libmpv 构建。
+本仓库自有源码采用 **MIT**，见 `LICENSE`。第三方的许可证单独列出：
+
+| 组件 | 许可证 | 文本位置 |
+| --- | --- | --- |
+| `libmpv-2.dll` | LGPL（zhongfly LGPL 构建，<https://github.com/zhongfly/mpv-winbuild>） | `licenses/COPYING.LGPL-2.1` |
+| `player/_vendor/mpv.py`（python-mpv 1.0.8） | GPL-2.0+ 或 LGPL-2.1+ 双许可 | `licenses/COPYING.GPL-2.0`、`licenses/COPYING.LGPL-2.1` |
+
+打包时 spec 会把这两份全文复制进 `_internal/licenses/`，**分发时请连同整个文件夹一起给出**，不要只发 exe。再分发 LGPL 组件时需遵守 LGPL 条款，并提供该构建的源码获取方式（上游地址见上表）。GPL 版 `libmpv-2.dll` 会引入源码披露义务，本项目不使用。
 
 ## 持续集成
 

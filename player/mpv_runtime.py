@@ -16,6 +16,9 @@ import sys
 from pathlib import Path
 
 ENV_LIB_DIR = "VFP_MPV_LIB_DIR"
+# 校验过的 DLL 绝对路径；vendored mpv.py 加载时优先用它，避免 PATH 上
+# 同名 mpv-2.dll 抢先加载（把「校验身份」与「加载身份」绑定）。
+ENV_DLL_PATH = "VFP_MPV_DLL_PATH"
 DLL_NAME = "libmpv-2.dll"
 
 
@@ -40,17 +43,24 @@ def _candidate_dirs() -> list[Path]:
 
 
 def prepare() -> Path:
-    """定位 DLL 目录并注入 PATH，返回该目录。失败抛 MpvRuntimeNotFound。"""
+    """定位并校验 DLL，注入 PATH 与绝对路径，返回该目录。失败抛 MpvRuntimeNotFound。
+
+    除了把 DLL 目录前置 PATH（兼容任意按名查找的加载器），还把校验过的
+    绝对路径写入 ``VFP_MPV_DLL_PATH``。vendored mpv.py 优先读这个变量并
+    直接 CDLL 该绝对路径，因此 PATH 上即使有同名 ``mpv-2.dll`` 也抢不走加载。
+    """
     tried: list[str] = []
     for directory in _candidate_dirs():
         directory = directory.resolve()
         tried.append(str(directory))
-        if not (directory / DLL_NAME).is_file():
+        dll_path = directory / DLL_NAME
+        if not dll_path.is_file():
             continue
         path = os.environ.get("PATH", "")
         parts = path.split(os.pathsep)
         if str(directory) not in parts:
             os.environ["PATH"] = str(directory) + os.pathsep + path
+        os.environ[ENV_DLL_PATH] = str(dll_path.resolve())
         return directory
     raise MpvRuntimeNotFound(
         f"找不到 {DLL_NAME}。已尝试：{', '.join(tried)}。"

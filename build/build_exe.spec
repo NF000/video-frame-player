@@ -26,6 +26,15 @@ from build_const import OUTPUT_NAME  # noqa: E402
 MPV = Path(os.environ.get("VFP_MPV_LIB_DIR") or str(ROOT / "vendor" / "mpv"))
 
 datas = [(str(MPV / "libmpv-2.dll"), "vendor/mpv")]
+# LGPL 合规：libmpv DLL 与 python-mpv 绑定均受 LGPL/GPL 约束，随分发包
+# 一并带上官方许可证全文（放在 _internal/licenses/）。
+for _lic in ("COPYING.LGPL-2.1", "COPYING.GPL-2.0"):
+    _lic_path = ROOT / "licenses" / _lic
+    if not _lic_path.is_file():
+        raise FileNotFoundError(
+            "缺少许可证文本 %s；LGPL 分发必须提供，请先补齐" % _lic_path
+        )
+    datas.append((str(_lic_path), "licenses"))
 binaries = []
 hiddenimports = []   # python-mpv 是随项目源码分发的单文件绑定，无需隐藏导入
 

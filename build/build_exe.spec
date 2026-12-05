@@ -5,8 +5,11 @@
   1. 必须 64 位 Python + 64 位 libmpv-2.dll，位数不一致会 WinError 193
   2. libmpv-2.dll 整体作为数据文件带上，放 _internal/vendor/mpv/；
      player/mpv_runtime.py 冻结态会同时查 _MEIPASS 与 exe 同级
-  3. 强烈建议 onedir：onefile 每次解压 98MB DLL 会显著拖慢启动
+  3. 强烈建议 onedir：onefile 每次解压 99MB DLL 会显著拖慢启动
   4. console=False 时看不到异常，调试期可临时改成 True
+  5. excludes 只挡 Python 模块，PySide6 hook 收集的 Qt 二进制家族必须在
+     Analysis 之后按名字过滤（见文件下半段），否则 Qml/Quick/Pdf/翻译包
+     等死重量每次都会被打进产物
 """
 import os
 import sys
@@ -55,6 +58,60 @@ a = Analysis(
     ],
     noarchive=False,
 )
+# ── 打包层瘦身 ────────────────────────────────────────────────────────────
+# 上面的 excludes 只挡 Python 模块，PySide6 的 PyInstaller hook 会把 Qt 的
+# 整个二进制家族无条件收进来，所以 Qml / Quick / Pdf 等 DLL、翻译包和用
+# 不到的插件每次都被打进产物。这里在 Analysis 之后按名字真正剔除。
+# 只删二进制与资源，不碰 a.pure / a.scripts，业务代码零影响。
+_STALE_QT_DLLS = {
+    "qt6quick.dll", "qt6qml.dll", "qt6pdf.dll",
+    "qt6qmlmodels.dll", "qt6qmlmeta.dll", "qt6qmlworkerscript.dll",
+}
+_UNUSED_PLUGIN_DIRS = ("tls", "networkinformation", "iconengines", "generic")
+
+
+def _norm(name):
+    return name.replace("\\", "/")
+
+
+def _is_stale_qt(name):
+    n = _norm(name)
+    return n.rsplit("/", 1)[-1].lower() in _STALE_QT_DLLS
+
+
+def _is_translation(name):
+    n = _norm(name)
+    return "/translations/" in n and n.lower().endswith(".qm")
+
+
+def _is_unused_plugin(name):
+    n = _norm(name)
+    return any("/plugins/" + d + "/" in n for d in _UNUSED_PLUGIN_DIRS)
+
+
+def _is_unused_network(name):
+    n = _norm(name)
+    base = n.rsplit("/", 1)[-1].lower()
+    # 项目零网络调用：Python ssl + OpenSSL + QtNetwork 全是死重量。
+    # _hashlib.pyd 是 libcrypto 的唯一 Python 侧引用，一并删掉后 hashlib
+    # 走纯 Python 回退（项目代码未使用 hashlib）。
+    return base in {"libcrypto-3-x64.dll", "libssl-3-x64.dll",
+                    "qt6network.dll", "_ssl.pyd", "_hashlib.pyd"}
+
+
+def _prune(toc, label):
+    before = len(toc)
+    kept = [e for e in toc if not (
+        _is_stale_qt(e[0]) or _is_translation(e[0])
+        or _is_unused_plugin(e[0]) or _is_unused_network(e[0])
+    )]
+    print("[slim] %s: %d -> %d" % (label, before, len(kept)))
+    return kept
+
+
+a.binaries = _prune(a.binaries, "binaries")
+a.datas = _prune(a.datas, "datas")
+
 pyz = PYZ(a.pure)
 
 exe = EXE(

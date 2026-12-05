@@ -1,8 +1,13 @@
 # Windows 桌面视频逐帧播放器
 
+[![tests](https://github.com/NF000/video-frame-player/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/NF000/video-frame-player/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
+[![Windows 64-bit](https://img.shields.io/badge/Windows-64%20bit-blue.svg)](https://www.microsoft.com/windows/)
+
 基于 **Python + PySide6 + libmpv** 的本地视频逐帧查看 / 分析工具，仅支持 **Windows 64 位**。所有处理都在本地完成，不访问网络。
 
-仓库：<https://github.com/NF000/video-frame-player>
+仓库：<https://github.com/NF000/video-frame-player> · 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
 
 > 当前版本 **0.5.0**（唯一来源 `player/app_meta.py`）。窗口标题始终带版本号，
 > 可一眼确认运行的是不是最新一次构建；打包 exe 也用同一版本号写启动日志。
@@ -323,7 +328,7 @@ conda activate video-player
 python -m unittest discover -s tests -v
 ```
 
-全部 **178 个单元测试**在 offscreen Qt 平台下运行，约 5 秒，不需要真实 mpv 运行时、视频文件或网络。
+全部 **183 个单元测试**在 offscreen Qt 平台下运行，约 5 秒，不需要真实 mpv 运行时、视频文件或网络。
 
 ```bash
 # 无显示器 / CI 环境的等价跑法
@@ -350,6 +355,7 @@ CI 见 `.github/workflows/tests.yml`：`windows-latest` + Python 3.12 跑上面�
 | `tests/test_playlist.py` | 自然排序、多层目录分组、递归扫描、不可读目录容错 |
 | `tests/test_app_support.py` | 版本号标题、文件日志幂等 / 滚动 / 不可写降级、启动现场 |
 | `tests/test_build_backup.py` | 模拟 PyInstaller 清空分发目录后的备份 / 恢复 |
+| `tests/test_mpv_runtime.py` | DLL 目录定位、校验后绝对路径绑定 `VFP_MPV_DLL_PATH`、缺失 DLL 不误绑定 |
 
 ### 真实引擎端到端（手工）
 

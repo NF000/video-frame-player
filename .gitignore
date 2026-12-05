@@ -9,13 +9,13 @@
 # ============================================================
 
 # ---------- 1. 打包与构建产物（可由 build/build_exe.bat 重新生成） ----------
-# PyInstaller onedir 成品，约 260MB（分发用，不入库）
+# PyInstaller onedir 成品，约 183MB（分发用，不入库）
 /dist/
 # PyInstaller --workpath 中间产物（.toc/.pyz/.pkg/xref 等）
 /output/
 # 只忽略 build 下自动生成的目录；build_exe.spec、build_exe.bat 是源码，必须保留
 /build/*/
-# VLC 下载/解压临时缓存（vlc-3.0.24，约 190MB）
+# 打包备份、冒烟启动与自检的临时数据（可随时重建）
 /.tmp/
 *.toc
 *.pyz
@@ -24,11 +24,10 @@ xref-*.html
 warn-*.txt
 base_library.zip
 
-# ---------- 2. 第三方运行时二进制（VLC 便携版 / libmpv DLL） ----------
+# ---------- 2. 第三方运行时二进制（libmpv DLL） ----------
 # 这些是第三方二进制，不是本仓库源码；可从官方发行包重新获得，
 # 入库会让仓库暴涨，也容易撞上托管平台单文件 100MB 上限。
 # 若确实要随仓库一起上传：把对应行注释掉即可。
-/vendor/vlc/
 /vendor/mpv/
 
 # ---------- 3. Python 通用 ----------

@@ -251,7 +251,7 @@ vendor/mpv/                 （不入库）LGPL 版 libmpv-2.dll
 | M5 | `MainWindow` 的 78 秒后台引导线程 + 进度看门狗 + `_BootBridge` | 整块删除，初始化同步完成 | mpv 构造几十毫秒；删掉约 80 行并发代码与竞态面。`init_engine(background=...)` 参数保留兼容 e2e 脚本但不再改变行为。 |
 | M6 | GPL 版 `libmpv-2.dll`（116MB）+ GPL 源码义务 | 改用 zhongfly/mpv-winbuild 的 LGPL 构建（98MB） | MIT 项目可合规闭源分发。体积收益小于早期估算（DLL 含完整解码器），但启动与帧精度收益确定。 |
 | M8 | 四步路线 Step4「最终单文件约 80MB」 | 保留 PyInstaller onedir，实测 183MB（初版 216MB、旧版 263MB） | 80MB 估算建立在「精简 libmpv」假设上；实际 LGPL DLL 就有 98MB，onefile 反复解压反而更慢。本机无 Nuitka，且项目无极致包体需求，按「删文件夹即卸载」习惯保留 onedir。此项**未达成原数字目标**，属已知偏差而非实现遗漏。 |
-| M9 | 216MB 产物中混进大量未使用组件 | `build_exe.spec` 在 `Analysis` 后按名字过滤 `a.binaries` / `a.datas`，删掉 Qt6 Quick/Qml/Pdf 系列 DLL、翻译包、无用的网络库（ssl/OpenSSL/QtNetwork/_hashlib）与插件，产物降到 183MB | spec 的 `excludes` 只挡 Python 模块，挡不住 PySide6 hook 收集的 Qt 二进制家族。实测 Core/Gui/Widgets/Svg/OpenGL 只互相依赖，不碰被删项；项目全代码零网络与 hashlib 调用，删网络库后 hashlib 走纯 Python 回退。178 单测全绿，打包 exe offscreen 启动日志显示引擎构造 89.85ms、DLL 定位正常，功能与性能零损失。**未动任何业务代码**。 |
+| M9 | 216MB 产物中混进大量未使用组件 | `build_exe.spec` 在 `Analysis` 后按名字过滤 `a.binaries` / `a.datas`，删掉 Qt6 Quick/Qml/Pdf 系列 DLL、翻译包、无用的网络库（ssl/OpenSSL/QtNetwork/_hashlib）与插件，产物降到 183MB | spec 的 `excludes` 只挡 Python 模块，挡不住 PySide6 hook 收集的 Qt 二进制家族。实测 Core/Gui/Widgets/Svg/OpenGL 只互相依赖，不碰被删项；项目全代码零网络与 hashlib 调用，删网络库后 hashlib 走纯 Python 回退。178 单测全绿，打包 exe offscreen 启动日志显示引擎构造 89.85ms、DLL 定位正常，功能与性能零损失。**未动任何业务代码**。2026-12-06 重新打包验证时发现 `imageformats/qpdf.dll`（PDF 图像解码插件，42KB）漏网，已补入过滤规则；重打包后 binaries 121→103、禁用家族零残留，offscreen 冒烟引擎构造 69.70ms、DLL 定位正常，产物仍 183MB。 |
 | M7 | `SessionStore` 的 writer 线程无显式停止入口 | 新增 `close()` 投递退出哨兵；测试 tearDown 调用 | 同进程反复创建 store 时线程累积，实测会触发 `Fatal Python error: Aborted`；加 `close()` 后 178 测试稳定全绿。 |
 
 ### 审计修复决策记录（v0.5.0 后）

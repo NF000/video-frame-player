@@ -75,6 +75,7 @@ a = Analysis(
 _STALE_QT_DLLS = {
     "qt6quick.dll", "qt6qml.dll", "qt6pdf.dll",
     "qt6qmlmodels.dll", "qt6qmlmeta.dll", "qt6qmlworkerscript.dll",
+    "qpdf.dll",  # imageformats 插件：PDF 图像解码，依赖的 Qt6Pdf 已剔除
 }
 _UNUSED_PLUGIN_DIRS = ("tls", "networkinformation", "iconengines", "generic")
 

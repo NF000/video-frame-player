@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import queue
 import sys
@@ -166,14 +167,20 @@ class SessionState:
         def _int(key: str, default: int, low: int, high: int) -> int:
             try:
                 value = int(data.get(key, default))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                # OverflowError：存档被手改成 1e400 这类无限大浮点数，
+                # int(inf) 会抛它；同样按字段损坏降级。
                 return default
             return max(low, min(high, value))
 
         def _float(key: str, default: float, low: float, high: float) -> float:
             try:
                 value = float(data.get(key, default))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                # OverflowError：超大 Python int（如 10**400）转 float 时抛出；
+                # 坏字符串与 inf/nan 同样按字段损坏走默认值。
+                return default
+            if not math.isfinite(value):
                 return default
             return max(low, min(high, value))
 
@@ -243,7 +250,9 @@ class SessionStore:
             return None
         try:
             data = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except ValueError as exc:
+            # JSONDecodeError 是 ValueError 子类；同时兜住超长整数在
+            # Python 3.11+ 触发的 ValueError，都与坏 JSON 同样降级。
             logger.warning("观看记录损坏，已忽略: %s", exc)
             return None
         return SessionState.from_dict(data)

@@ -146,7 +146,7 @@ def scan_folder(
 
 
 class Playlist:
-    """有序播放列表，负责当前序号与前后切换。不碰 VLC，纯数据。"""
+    """有序播放列表，负责当前序号与前后切换。不碰播放引擎，纯数据。"""
 
     def __init__(self) -> None:
         self._items: list[Path] = []

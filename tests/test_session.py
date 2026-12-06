@@ -4,7 +4,7 @@
     conda activate video-player
     python -m unittest discover -s tests -v
 
-不依赖真实 VLC：FakeEngine 替身模拟「后台打开完成」回调，在 offscreen Qt
+不依赖真实播放引擎：FakeEngine 替身模拟「后台打开完成」回调，在 offscreen Qt
 平台下完整走一遍 启动恢复 → 后台重建列表 → on_opened → 断点 seek → 关窗落盘。
 """
 from __future__ import annotations
@@ -47,7 +47,7 @@ class FakeEngine:
     """记录调用、不碰真实播放引擎的替身。"""
 
     def __init__(self, win_id: int) -> None:
-        self.lib_dir = "fake-vlc"
+        self.lib_dir = "fake-mpv"
         self.opened_paths: list[tuple] = []
         self.seek_calls: list[int] = []
         self.pause_calls = 0
@@ -219,6 +219,44 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(state.index, 0)
         self.assertEqual(state.rate, 4.0)
         self.assertEqual(state.current_path, "")
+
+    def test_non_finite_values_degrade_instead_of_crashing(self) -> None:
+        """存档被手改成 1e400 时 load() 仍承诺静默降级，不抛 OverflowError。"""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps({
+            "version": VERSION, "position_ms": 1e400, "duration_ms": 1e400,
+            "index": 1e400, "volume": 1e400, "rate": 1e400,
+        }), encoding="utf-8")
+        state = self.store.load()
+        self.assertIsNotNone(state)
+        self.assertEqual(state.position_ms, 0)
+        self.assertEqual(state.duration_ms, 0)
+        self.assertEqual(state.index, 0)
+        self.assertEqual(state.volume, 80)    # _int 捕获后走默认值
+        self.assertEqual(state.rate, 1.0)     # _float 拒绝非有限值，走默认值
+
+    def test_float_field_rejects_overflow_and_non_finite(self) -> None:
+        """_float 的 OverflowError / inf / nan 分支都回默认值；正常越界仍收敛到边界。"""
+        for bad in (10 ** 400, float("inf"), float("-inf"), float("nan"), "9" * 5000):
+            state = SessionState.from_dict({"version": VERSION, "rate": bad})
+            self.assertIsNotNone(state)
+            self.assertEqual(state.rate, 1.0, f"{type(bad).__name__} 应回默认值")
+
+        self.assertEqual(
+            SessionState.from_dict({"version": VERSION, "rate": 999.0}).rate, 4.0
+        )
+        self.assertEqual(
+            SessionState.from_dict({"version": VERSION, "rate": -5.0}).rate, 0.25
+        )
+
+    def test_oversized_integer_degrades_to_no_record(self) -> None:
+        """超长整数字节串触发 json.loads ValueError，同样按损坏处理。"""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(
+            '{"version": 1, "position_ms": ' + "9" * 5000 + "}",
+            encoding="utf-8",
+        )
+        self.assertIsNone(self.store.load())
 
     def test_clear(self) -> None:
         self.store.flush(SessionState(current_path="x.mp4"))

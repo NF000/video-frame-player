@@ -1,4 +1,4 @@
-"""写盘节流与断点恢复状态机的纯逻辑测试（不需要 Qt / VLC / 磁盘）。
+"""写盘节流与断点恢复状态机的纯逻辑测试（不需要 Qt / 播放引擎 / 磁盘）。
 
 覆盖 ui/session_flow.py：SavePolicy 的节流判定、ResumeFlow 的两阶段 seek
 （提交 → 隔一拍校验 → 未落地重试）、片尾断点、取消 / 中止 / 重试耗尽。
@@ -143,8 +143,8 @@ class ResumeFlowPlanTests(unittest.TestCase):
         flow.finish()
         self.assertIsNone(flow.pending_seek_ms)
 
-    def test_submit_then_vlc_resets_position_retries(self) -> None:
-        # VLC 乐观 set_time 后把位置冲回 0：必须重新提交一轮，不能同拍判成功
+    def test_submit_then_engine_resets_position_retries(self) -> None:
+        # 引擎乐观 seek 后把位置冲回 0：必须重新提交一轮，不能同拍判成功
         flow = self._begin(ResumeFlow())
         self.assertEqual(flow.plan(
             busy=False, length_ms=120000, seekable=True, actual_ms=0,

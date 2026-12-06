@@ -25,7 +25,7 @@
 | --- | --- |
 | 格式 | mp4 / mkv / avi |
 | 播放控制 | 播放·暂停·停止、**单击视频画面切换播放/暂停**、进度条拖动（毫秒刻度）、音量 / 静音、0.5x / 1x / 2x / 3x 倍速 |
-| 精确跳转 | 进度条右侧输入框填时间码回车即跳：`HH:MM:SS.mmm` / `MM:SS.mmm` / `12.5`（秒）/ `480ms`，全角冒号逗号也认 |
+| 精确跳转 | 进度条右侧输入框填时间码回车即跳：`HH:MM:SS.mmm` / `MM:SS.mmm` / `12.5`（秒）/ `480ms`，全角冒号逗号也认；非法字符（如 `²`）按格式错误处理，不会崩 |
 | 播完重播 | 播放到结尾后再按空格 / 点画面，从当前集开头重新播放，不会卡在 Ended 死状态；播放列表最后一集播完只提示，不空转 |
 | 出错提示 | 播放引擎进入 Error 状态时状态栏给出「无法播放 X：文件可能损坏，或缺少对应解码器」，同一文件只报一次，日志留 ERROR 现场 |
 | 逐帧 | **暂停时** `←` / `→` 单帧后退 / 前进；mpv 原生 `frame-back-step`，状态栏显示帧号与 fps |
@@ -89,8 +89,13 @@ python main.py
 
 ## 打包成 exe
 
+一键入口二选一（两者做同样的事：备份运行数据 → PyInstaller 构建 → 恢复运行数据）：
+
 ```bat
-build\build_exe.bat
+build\build_exe.bat          :: cmd
+```
+```powershell
+.\build\build_exe.ps1        # PowerShell（可传 Python 路径作第一个参数）
 ```
 
 产物：`dist\VideoFramePlayer\VideoFramePlayer.exe`（onedir 模式；目录名固定，不随版本号变化）。
@@ -123,12 +128,16 @@ python build/backup_runtime.py restore
 
 > **改完源码一定要重新打包。** `dist\` 里的 exe 是上次打包时的快照，不会随源码自动更新。改了功能却仍运行旧 exe，会表现为「新功能没生效」。可用 `VideoFramePlayer.exe` 的修改时间确认是否为最新一次打包产物。
 
-打包用哪个 Python，按以下优先级自动选择，脚本里不再写死任何本机路径：
+打包用哪个 Python，**只认当前激活的环境**，不写死路径、不留额外配置文件：
 
-1. 第一个命令行参数：`build_exe.bat "D:\your\env\python.exe"`
-2. 环境变量：`set PYTHON_EXE=D:\your\env\python.exe`
-3. 当前已激活 conda 环境：`%CONDA_PREFIX%\python.exe`
+1. 第一个命令行参数：`build_exe.bat "D:\your\env\python.exe"`（一次性覆盖，不落盘）
+2. 当前激活的 conda 环境：`%CONDA_PREFIX%\python.exe`
+3. 当前激活的 venv / uv 环境：`%VIRTUAL_ENV%\Scripts\python.exe`
 4. PATH 中的 `python`
+
+先在终端激活你的 conda / uv 环境（`conda activate video-player` 或激活 `.venv`），再跑脚本。
+**不设全局 `PYTHON_EXE`，也不建项目内 Python 路径文件**——Python 来源只有一个，
+换环境只需重新激活，其他项目完全不受影响，出问题也好排查。
 
 `build_exe.spec` 同样会读取 `VFP_MPV_LIB_DIR` 决定打包时复制哪份 DLL；未设置时取 `vendor/mpv/`。
 
@@ -245,6 +254,16 @@ vendor/mpv/                 （不入库）LGPL 版 libmpv-2.dll
 | M9 | 216MB 产物中混进大量未使用组件 | `build_exe.spec` 在 `Analysis` 后按名字过滤 `a.binaries` / `a.datas`，删掉 Qt6 Quick/Qml/Pdf 系列 DLL、翻译包、无用的网络库（ssl/OpenSSL/QtNetwork/_hashlib）与插件，产物降到 183MB | spec 的 `excludes` 只挡 Python 模块，挡不住 PySide6 hook 收集的 Qt 二进制家族。实测 Core/Gui/Widgets/Svg/OpenGL 只互相依赖，不碰被删项；项目全代码零网络与 hashlib 调用，删网络库后 hashlib 走纯 Python 回退。178 单测全绿，打包 exe offscreen 启动日志显示引擎构造 89.85ms、DLL 定位正常，功能与性能零损失。**未动任何业务代码**。 |
 | M7 | `SessionStore` 的 writer 线程无显式停止入口 | 新增 `close()` 投递退出哨兵；测试 tearDown 调用 | 同进程反复创建 store 时线程累积，实测会触发 `Fatal Python error: Aborted`；加 `close()` 后 178 测试稳定全绿。 |
 
+### 审计修复决策记录（v0.5.0 后）
+
+| 编号 | 审计发现 | 采用方案 | 理由与验证依据 |
+| --- | --- | --- | --- |
+| A1 | `SessionState.from_dict()` 的 `_int` 只捕获 TypeError/ValueError，存档被手改成 `1e400` 时 `int(inf)` 抛 OverflowError，破坏 `load()` 的静默降级承诺 | `_int` 捕获 OverflowError；`load()` 的 JSON 解析从 `JSONDecodeError` 放宽到 `ValueError`（顺带兜住 Python 3.11+ 的超长整数限制） | 原路径实测可达；修复后 `1e400` 与 5000 位整数存档都降级为无害值 / 无记录。新增 2 个回归测试。 |
+| A2 | `parse_timecode('²ms')` 抛 ValueError：`'²'.isdigit()` 为真但 `int('²')` 失败，与「解析失败返回 None」承诺不符 | 新增 `_ascii_digits()` 只认 ASCII 0–9，替换 3 处 `isdigit()`；`int()` 再兜 ValueError（超长数字串） | 输入来自用户手填，必须在 UI 层就安全返回 None；实测上标数字、全角数字、5000 位数字全部返回 None。新增 2 个回归测试。 |
+| A3 | `format_timecode` / `format_clock` 传 inf 抛 OverflowError，异常时长下可能让状态栏崩掉 | 新增 `_safe_ms()` 统一收敛，非法值按 0 显示 | 显示函数不该成为崩溃点；实测 `1e400` / nan / 非数字都返回时间零点。新增 1 个回归测试。 |
+| A4 | 多处注释/测试名仍在用 VLC 描述当前行为（代码早已迁移 libmpv）；分发目录残留冒烟测试的 `session.json` 与 `logs/app.log` | 清理描述当前行为的注释与测试命名；保留迁移历史对比、`VFP_ENGINE=vlc` 兼容提示与历史留档（项目惯例）；删除分发目录残留数据 | 历史记录按原样保留可复核；分发包若不清理会把自己的观看记录送出去——**必须在 backup→restore 之后清理**，否则 restore 会把旧数据带回来。 |
+| A5 | 二次审计发现 `_float` 仍只捕获 TypeError/ValueError：超大 Python int（`10**400`，可由 `from_dict()` 直接传入）转 float 抛 OverflowError；`inf` / `nan` 不抛却被 `min/max` 收敛成 4.0，损坏值被当成「合法倍速」恢复 | `_float` 捕获 OverflowError；非有限值用 `math.isfinite()` 拒绝，统一回默认值 1.0；正常越界仍收敛到 0.25–4.0 | 倍速直接送进播放引擎，非有限值比默认值更危险；字段损坏回默认值与 `_int` 语义一致。新增 1 个回归测试（5 种非法值 + 2 种合法越界）。 |
+
 ### 启动阶段（v0.5.0 起）
 
 旧版「刚打开就未响应」的根因是 VLC 的 `libvlc_new()` 同步扫描 360 个插件 DLL（隔天冷启动实测 78 秒）。0.3.0 用后台引导线程缓解，0.3.1 用插件缓存修复进一步压到 0.1 秒量级。v0.5.0 换内核后这一整块复杂度**被删除**：
@@ -288,7 +307,7 @@ vendor/mpv/                 （不入库）LGPL 版 libmpv-2.dll
 
 - **记录内容**：当前文件夹（递归播放列表）、正在播放的视频、播放位置、倍速、音量、静音状态，以及退出时是否正在播放。
 - **恢复行为**：启动后自动重建播放列表、定位到上次那一集并跳到断点。退出时正在播放 → 恢复后继续播放；退出时是暂停 → 恢复后停在断点，按空格或点击画面继续。状态栏会提示「已恢复上次观看」。
-- **失效容错**：视频被移动/删除、文件夹不可读、记录损坏或版本不符，都只是跳过恢复，不弹框、不影响启动。
+- **失效容错**：视频被移动/删除、文件夹不可读、记录损坏 / 版本不符 / 字段数值溢出（如手改成 `1e400`）或出现非有限倍速，都只是跳过恢复或收敛为默认值，不弹框、不影响启动。
 - **不跳到片尾**：上次停在结尾 2 秒内时从头播，避免一打开就触发「播完自动续播」跳到下一集。
 - **状态文件**：UTF-8，几百字节，默认写在**项目自身目录**，不写 C 盘。删除该文件即可清除记录；把里面的 `auto_resume` 改成 `false` 可临时关闭自动恢复。
 
@@ -328,7 +347,7 @@ conda activate video-player
 python -m unittest discover -s tests -v
 ```
 
-全部 **183 个单元测试**在 offscreen Qt 平台下运行，约 5 秒，不需要真实 mpv 运行时、视频文件或网络。
+全部 **189 个单元测试**在 offscreen Qt 平台下运行，约 5 秒，不需要真实 mpv 运行时、视频文件或网络。
 
 ```bash
 # 无显示器 / CI 环境的等价跑法
@@ -345,10 +364,10 @@ CI 见 `.github/workflows/tests.yml`：`windows-latest` + Python 3.12 跑上面�
 | `tests/test_engine_boot.py` | 同步初始化即接线、失败提示、幂等、关窗释放引擎 |
 | `tests/test_frames.py` | fps 校准、帧序号维护、原生单帧前进 / 后退、命令失败不误减帧序号 |
 | `tests/test_session_controller.py` | 会话控制器独立单测（FakeHost + 假存档，不构造 MainWindow） |
-| `tests/test_session.py` | 假引擎跑完整恢复链路、存档容错、异步合并写、数据根与旧存档搬迁 |
+| `tests/test_session.py` | 假引擎跑完整恢复链路、存档容错（含 `1e400` / `10**400` 溢出、非有限倍速与超长整数）、异步合并写、数据根与旧存档搬迁 |
 | `tests/test_playback_states.py` | Error 状态每个文件只报一次、播完重播、进度条毫秒刻度、时间码跳转与编辑守卫 |
 | `tests/test_playlist_controller.py` | 切集控制器：Ended 只消费一次、手动停止不续播、busy 跳过、上 / 下一个 |
-| `tests/test_timecode.py` | 时间码解析与格式化、全角冒号逗号、往返一致 |
+| `tests/test_timecode.py` | 时间码解析与格式化、全角冒号逗号、往返一致、非 ASCII 数字拒绝、inf / nan 显示降级 |
 | `tests/test_build_const.py` | 产物目录解析优先级、dist 根缺失安静跳过、CLI 退出码与守门断言 |
 | `tests/test_video_click.py` | 点击画面三条检测通道、去重、主窗口接线 |
 | `tests/test_session_flow.py` | 写盘节流判定、两阶段 seek 状态机、取消 / 中止 / 重试耗尽 |

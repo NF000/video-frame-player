@@ -6,11 +6,11 @@
 
 这里**不 import Qt、不碰播放引擎、不读写磁盘**：外部世界（引擎状态、控件、
 定时器、信号）全部由 MainWindow 通过参数/回调接进来。好处是这套状态机
-可以脱离 GUI 和真实 VLC 做单测，主窗口只留 UI 胶水。
+可以脱离 GUI 和真实播放引擎做单测，主窗口只留 UI 胶水。
 
-背景（为什么必须有「隔一拍校验」）：VLC 刚起播时 ``set_time()`` 会乐观
-返回成功、``get_time()`` 也立刻报出目标值，但随后 demux 真正开始又把位置
-冲回 0。同拍判定会得到「已恢复」的假阳性，因此提交与校验必须分开两拍。
+背景（为什么必须有「隔一拍校验」）：播放器刚起播时 seek 可能先乐观
+返回成功、位置也立刻报出目标值，但随后 demux 真正开始又把位置冲回 0。
+同拍判定会得到「已恢复」的假阳性，因此提交与校验必须分开两拍。
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from dataclasses import dataclass
 SAVE_INTERVAL_MS = 5000        # 播放期间节流写盘间隔
 SAVE_POSITION_EPSILON_MS = 1000  # 位置变化不足 1 秒且无其它改动时跳过写盘
 RESTORE_DELAY_MS = 400         # 引擎就绪后再延迟恢复，避开启动首帧
-SEEK_RETRY_MS = 200            # 等 VLC 起播 / 确认 seek 的重试间隔
+SEEK_RETRY_MS = 200            # 等引擎起播 / 确认 seek 的重试间隔
 MAX_SEEK_RETRIES = 15          # 最多等 3 秒，绝不无限等
 SEEK_TOLERANCE_MS = 1500       # 判定断点是否真正落地的容差
 RESTORE_TAIL_MS = 2000         # 断点太靠近片尾时从头播，避免恢复即自动续播
@@ -157,7 +157,7 @@ class ResumeFlow:
         actual = max(0, int(actual_ms))
         self.last_actual_ms = actual
 
-        # 阶段 1：等 VLC 进入可 seek 状态后提交跳转
+        # 阶段 1：等引擎进入可 seek 状态后提交跳转
         if not self.seek_submitted:
             if (length_ms <= 0 or not seekable) \
                     and self.seek_attempts < self.max_retries:
@@ -167,7 +167,7 @@ class ResumeFlow:
             self.seek_attempts += 1
             return "submit"
 
-        # 阶段 2：延迟校验。VLC 若把位置冲回 0，重新提交一轮
+        # 阶段 2：延迟校验。若位置被冲回 0，重新提交一轮
         if target > 0 and abs(actual - target) > self.tolerance_ms:
             self.seek_submitted = False
             if self.seek_attempts < self.max_retries:

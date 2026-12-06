@@ -1,6 +1,6 @@
 """主窗口层新增行为：Error 提示、播完重播、毫秒刻度进度条、时间码跳转。
 
-这些用例都跑 offscreen Qt + 假引擎，不碰真实 VLC 与真实存档。
+这些用例都跑 offscreen Qt + 假引擎，不碰真实播放引擎与真实存档。
 """
 from __future__ import annotations
 

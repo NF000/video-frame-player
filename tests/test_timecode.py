@@ -50,6 +50,16 @@ class ParseTimecodeTests(unittest.TestCase):
     def test_none_input(self) -> None:
         self.assertIsNone(parse_timecode(None))  # type: ignore[arg-type]
 
+    def test_unicode_digits_are_rejected(self) -> None:
+        """'²'.isdigit() 为真但 int('²') 抛 ValueError，不能让输入崩到 UI。"""
+        for text in ("²ms", "00:00:0²", "1²", "00:00:00.²²", "１２３"):
+            self.assertIsNone(parse_timecode(text), f"{text!r} 不该被接受")
+
+    def test_oversized_number_returns_none(self) -> None:
+        """超长数字串（Python 3.11+ int 位数上限）同样按解析失败处理。"""
+        self.assertIsNone(parse_timecode("9" * 5000))
+        self.assertIsNone(parse_timecode("9" * 5000 + "ms"))
+
 
 class FormatTests(unittest.TestCase):
     def test_timecode_is_fixed_width(self) -> None:
@@ -65,6 +75,12 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(format_clock(312480), "05:12")
         self.assertEqual(format_clock(3723400), "1:02:03")
         self.assertEqual(format_clock(-5), "00:00")
+
+    def test_non_finite_and_invalid_values_degrade_to_zero(self) -> None:
+        """int(inf) 抛 OverflowError；显示函数必须兜住，不能让状态栏崩掉。"""
+        for bad in (float("inf"), float("-inf"), float("nan"), "oops", None):
+            self.assertEqual(format_timecode(bad), "00:00:00.000")  # type: ignore[arg-type]
+            self.assertEqual(format_clock(bad), "00:00")            # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

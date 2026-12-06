@@ -33,7 +33,7 @@ set QT_QPA_PLATFORM=offscreen
 python -m unittest discover -s tests
 ```
 
-当前 **183 个测试**，约 5 秒。CI 在 push / PR 时跑同一套（Windows + Python 3.12），
+当前 **189 个测试**，约 5 秒。CI 在 push / PR 时跑同一套（Windows + Python 3.12），
 另有独立 job 守打包脚本。
 
 真实引擎的端到端验证是手工脚本，不会被 discover 收集，需要真实 libmpv 和音频设备：
@@ -65,15 +65,26 @@ python tests/e2e/e2e_session.py restore   # 期望 RESUME_OK = True
 用 onedir，整包分发（单个 exe 找不到 DLL）。PyInstaller 的 `COLLECT` 会先清空分发目录，
 而冻结态的数据根恰好就是它——所以必须走「备份 → 构建 → 恢复」三步：
 
-```bash
-python build/backup_runtime.py backup
-env -u PYTHONPATH python -m PyInstaller --noconfirm --distpath dist --workpath output build/build_exe.spec
-python build/backup_runtime.py restore
+一键入口：`build\build_exe.bat`（cmd）或 `.\build\build_exe.ps1`（PowerShell，可传 Python 路径作第一个参数）。
+**先激活环境再打包**（conda / uv 都行）。两台脚本只认当前激活的环境，顺序是：
+命令行参数（一次性覆盖）→ `%CONDA_PREFIX%`（conda）→ `%VIRTUAL_ENV%`（venv / uv）→ PATH。
+刻意**不设全局 `PYTHON_EXE`、也不建项目内 Python 路径文件**：Python 来源只有一个，
+换环境只需重新激活，不会影响其他项目，排查时也不会有「到底用的哪个 Python」的歧义。
+
+手动三步（PowerShell）：
+
+```powershell
+$py = "python"   # 或 "D:\software\miniconda3\envs\video-player\python.exe"
+# 先 cd 到项目根目录（如 Set-Location "D:\project\windows-project\video-frame-player"）
+$env:PYTHONPATH = $null
+& $py build\backup_runtime.py backup
+& $py -m PyInstaller --noconfirm --distpath dist --workpath output build\build_exe.spec
+& $py build\backup_runtime.py restore
 ```
 
-中间那步在 Git Bash 下必须带 `env -u PYTHONPATH`，否则 PyInstaller 清理 `dist` 时会被
-安全钩子拦下。产物在 `dist/VideoFramePlayer/`，目录名由 `build/build_const.py` 的
-`OUTPUT_NAME` 决定，不含版本后缀。
+`$env:PYTHONPATH = $null` 必须保留（Git Bash 下等价写法是 `env -u PYTHONPATH`），
+否则 PyInstaller 清理 `dist` 时会被安全钩子拦下。产物在 `dist/VideoFramePlayer/`，
+目录名由 `build/build_const.py` 的 `OUTPUT_NAME` 决定，不含版本后缀。
 
 打包层有两处刻意设计，改 spec 时别踩：
 

@@ -257,7 +257,7 @@ class SessionController:
         """引擎打开完成。返回 True 表示正在恢复断点、后续 seek 已接管。"""
         if self._closing() or self.flow.pending_seek_ms is None:
             return False
-        # VLC 刚 play() 时可能还没解析出时长，延迟一拍再 seek（不阻塞）
+        # 引擎刚打开文件时可能还没解析出时长，延迟一拍再 seek（不阻塞）
         self.flow.on_media_opened()
         QTimer.singleShot(SEEK_RETRY_MS, self.apply_pending_seek)
         return True
@@ -265,9 +265,9 @@ class SessionController:
     def apply_pending_seek(self) -> None:
         """断点 seek 的状态机驱动：决策在 ResumeFlow，副作用留在这里。
 
-        VLC 刚起播时 ``set_time()`` 会乐观返回成功、``get_time()`` 也立刻
-        报出目标值，随后 demux 真正开始又把位置冲回 0。因此必须「提交 →
-        隔一拍校验 → 未落地重试」，且重试次数有限；引擎调用只往后台 worker
+        刚起播时 seek 可能乐观返回成功、位置也立刻报出目标值，随后 demux
+        真正开始又会把它冲回 0。因此必须「提交 → 隔一拍校验 → 未落地重试」，
+        且重试次数有限；引擎调用只往后台 worker
         投递任务，主线程不做任何阻塞式引擎调用。
         """
         engine = self._engine()

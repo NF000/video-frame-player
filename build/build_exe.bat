@@ -7,11 +7,14 @@ REM            The folder name lives in build\build_const.py (OUTPUT_NAME,
 REM            fixed, no version suffix); this script asks it instead of
 REM            hard-coding a path.
 REM
-REM  Python interpreter is chosen by priority, no hard-coded local path:
-REM    1) first argument:      build_exe.bat "D:\your\env\python.exe"
-REM    2) env var PYTHON_EXE:  set PYTHON_EXE=D:\your\env\python.exe
-REM    3) active conda env:    %CONDA_PREFIX%\python.exe
+REM  Python comes from the ACTIVE environment only (conda / uv):
+REM    1) first argument:      build_exe.bat "D:\your\env\python.exe"  (one-off)
+REM    2) active conda env:    %CONDA_PREFIX%\python.exe
+REM    3) active venv / uv:    %VIRTUAL_ENV%\Scripts\python.exe
 REM    4) python on PATH
+REM  No global PYTHON_EXE and no project-local python path file: one source
+REM  of truth keeps other projects untouched and failures easy to diagnose.
+REM  Run from a terminal with the env activated (conda activate / uv).
 REM
 REM  libmpv runtime dir: env var VFP_MPV_LIB_DIR wins, else project vendor\mpv
 REM  (same lookup order as player\mpv_runtime.py)
@@ -27,8 +30,8 @@ setlocal
 set "PROJ=%~dp0.."
 
 set "PY=%~1"
-if not defined PY set "PY=%PYTHON_EXE%"
 if not defined PY if defined CONDA_PREFIX if exist "%CONDA_PREFIX%\python.exe" set "PY=%CONDA_PREFIX%\python.exe"
+if not defined PY if defined VIRTUAL_ENV if exist "%VIRTUAL_ENV%\Scripts\python.exe" set "PY=%VIRTUAL_ENV%\Scripts\python.exe"
 if not defined PY set "PY=python"
 
 set "MPVDIR=%PROJ%\vendor\mpv"
@@ -40,8 +43,7 @@ echo libmpv: %MPVDIR%
 "%PY%" -c "import sys, PySide6, PyInstaller; print('  ' + sys.version.split()[0])" 2>nul
 if errorlevel 1 (
   echo [ERROR] Python not usable or missing PySide6 / PyInstaller: %PY%
-  echo Activate the env and run: pip install -r requirements.txt
-  echo Or pass an interpreter:  build_exe.bat "D:\your\env\python.exe"
+  echo Activate your conda / uv env first, or pass it as an argument.
   pause
   exit /b 1
 )

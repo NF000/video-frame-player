@@ -5,7 +5,7 @@
     python -m unittest discover -s tests -v
 
 验证三条点击通道（Qt 鼠标事件 / WM_PARENTNOTIFY / 轮询兜底）的去重与边界，
-以及主窗口是否把 clicked 信号接到了播放控制。测试全程不依赖真实 VLC。
+以及主窗口是否把 clicked 信号接到了播放控制。测试全程不依赖真实播放引擎。
 """
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ class VideoClickTests(unittest.TestCase):
 
     # ---- 通道 2：WM_PARENTNOTIFY 原生消息 ----
     @unittest.skipUnless(_IS_WINDOWS, "WM_PARENTNOTIFY 仅 Windows 有效")
-    def test_parent_notify_from_vlc_child_window(self) -> None:
+    def test_parent_notify_from_mpv_child_window(self) -> None:
         from ui.video_widget import WM_LBUTTONDOWN, WM_PARENTNOTIFY, _MSG
 
         msg = _MSG()
@@ -95,7 +95,7 @@ class VideoClickTests(unittest.TestCase):
         self.widget.nativeEvent(
             b"windows_generic_MSG", ctypes.addressof(msg)
         )
-        self.assertEqual(self.count, 1, "VLC 子窗口的点击应转发为 clicked")
+        self.assertEqual(self.count, 1, "mpv 子窗口的点击应转发为 clicked")
 
     @unittest.skipUnless(_IS_WINDOWS, "WM_PARENTNOTIFY 仅 Windows 有效")
     def test_parent_notify_ignores_other_messages(self) -> None:
